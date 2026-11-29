@@ -26,6 +26,7 @@ Sources: the per-model cards linked in ``source_url`` (fetched 2026-10-11).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from typing import Literal
 
 from app.services.pricing_types import OfficialProfilePricing, TokenRates, per_token
@@ -78,11 +79,31 @@ class GptRoute:
     ultrafast_pricing: OfficialProfilePricing | None = None
     # Mantle regions that serve Ultrafast (Runtime profiles serve it anywhere).
     ultrafast_mantle_regions: tuple[str, ...] = ()
+    # Launch promotion: Ultrafast billed at these rates through
+    # ``ultrafast_promo_until`` (inclusive, UTC), ``ultrafast_pricing`` after.
+    ultrafast_promo_pricing: OfficialProfilePricing | None = None
+    ultrafast_promo_until: date | None = None
 
-    def pricing_for_tier(self, service_tier: str | None) -> OfficialProfilePricing:
+    def current_ultrafast_pricing(
+        self, today: date | None = None
+    ) -> OfficialProfilePricing | None:
+        """Ultrafast rates in effect on *today* (UTC), honouring any promotion."""
+        if self.ultrafast_pricing is None:
+            return None
+        if self.ultrafast_promo_pricing is not None and self.ultrafast_promo_until:
+            today = today or datetime.now(timezone.utc).date()
+            if today <= self.ultrafast_promo_until:
+                return self.ultrafast_promo_pricing
+        return self.ultrafast_pricing
+
+    def pricing_for_tier(
+        self, service_tier: str | None, today: date | None = None
+    ) -> OfficialProfilePricing:
         """Model-card rates for the service tier that actually served a request."""
-        if is_ultrafast(service_tier) and self.ultrafast_pricing is not None:
-            return self.ultrafast_pricing
+        if is_ultrafast(service_tier):
+            ultrafast = self.current_ultrafast_pricing(today)
+            if ultrafast is not None:
+                return ultrafast
         return self.pricing
 
 
@@ -104,6 +125,9 @@ class _Family:
     runtime_explicit: frozenset[str]
     ultrafast_multiplier: int | None = None
     ultrafast_mantle_regions: tuple[str, ...] = ()
+    # (multiplier, last promotional day inclusive), applied before the
+    # regular ``ultrafast_multiplier``.
+    ultrafast_promo: tuple[int, date] | None = None
 
 
 def is_ultrafast(service_tier: str | None) -> bool:
@@ -122,6 +146,7 @@ def _family(
     runtime_explicit: frozenset[str] = NO_EXPLICIT,
     ultrafast_multiplier: int | None = None,
     ultrafast_mantle_regions: tuple[str, ...] = (),
+    ultrafast_promo: tuple[int, date] | None = None,
 ) -> _Family:
     return _Family(
         canonical_id=canonical_id,
@@ -136,6 +161,7 @@ def _family(
         runtime_explicit=runtime_explicit,
         ultrafast_multiplier=ultrafast_multiplier,
         ultrafast_mantle_regions=ultrafast_mantle_regions,
+        ultrafast_promo=ultrafast_promo,
     )
 
 
@@ -214,6 +240,30 @@ _FAMILIES: tuple[_Family, ...] = (
         # "Ultrafast prices are six times the corresponding Standard prices";
         # Mantle Ultrafast only in us-east-1 (us-west-2 is Standard only).
         ultrafast_multiplier=6,
+        ultrafast_mantle_regions=("us-east-1",),
+    ),
+    _family(
+        "openai.gpt-6.2-astra",
+        "GPT-6.2 Astra",
+        "openai-gpt-6-2-astra",
+        regional=(
+            ("8.80", "11.00", "0.44", "44.00"),
+            ("17.60", "22.00", "0.88", "66.00"),
+        ),
+        global_=(
+            ("8.00", "10.00", "0.40", "40.00"),
+            ("16.00", "20.00", "0.80", "60.00"),
+        ),
+        # The card lists explicit caching on Responses for both endpoints.
+        # Text breakpoints are the documented baseline; image breakpoints have
+        # not been probed live for 6.2 yet, so only text is accepted for now.
+        mantle_explicit=TEXT_ONLY,
+        runtime_explicit=TEXT_ONLY,
+        # "promotional pricing of 3x the Standard rate through February 28,
+        # 2027. Starting March 1, 2027, Ultrafast pricing moves to 6x";
+        # Mantle Ultrafast only in us-east-1.
+        ultrafast_multiplier=6,
+        ultrafast_promo=(3, date(2027, 2, 28)),
         ultrafast_mantle_regions=("us-east-1",),
     ),
     _family(
@@ -347,6 +397,7 @@ def _build_routes() -> dict[str, GptRoute]:
         for model_id, endpoint, scope, explicit, short, long in entries:
             pricing = _pricing(model_id, family.card_slug, short, long)
             factor = family.ultrafast_multiplier
+            promo = family.ultrafast_promo if factor else None
             routes[model_id] = GptRoute(
                 model_id=model_id,
                 canonical_id=family.canonical_id,
@@ -361,6 +412,10 @@ def _build_routes() -> dict[str, GptRoute]:
                 ultrafast_mantle_regions=(
                     family.ultrafast_mantle_regions if endpoint == "mantle" else ()
                 ),
+                ultrafast_promo_pricing=(
+                    _scaled_pricing(pricing, promo[0]) if promo else None
+                ),
+                ultrafast_promo_until=promo[1] if promo else None,
             )
     return routes
 
