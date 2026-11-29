@@ -1736,6 +1736,7 @@ class PricingUpdater:
             # ── OpenAI / xAI inference profiles ───────────────────
             # New Marketplace-backed Price List rows use the model ID itself
             # in the `model` attribute instead of the Bedrock display name.
+            "openai.gpt-6.2-astra": "openai.gpt-6.2-astra",
             "openai.gpt-6.1-sol": "openai.gpt-6.1-sol",
             "openai.gpt-6.1-terra": "openai.gpt-6.1-terra",
             "openai.gpt-6-sol": "openai.gpt-6-sol",
@@ -1743,6 +1744,7 @@ class PricingUpdater:
             "openai.gpt-6-astra": "openai.gpt-6-astra",
             "xai.grok-4.3": "xai.grok-4.3",
             "xai.grok-4.6": "xai.grok-4.6",
+            "GPT-6.2 Astra": "openai.gpt-6.2-astra",
             "GPT-6.1 Sol": "openai.gpt-6.1-sol",
             "GPT-6.1 Terra": "openai.gpt-6.1-terra",
             "GPT-6 Sol": "openai.gpt-6-sol",

@@ -87,8 +87,9 @@ def _gpt_route_row(route: GptRoute) -> Dict[str, Any]:
     """Render one catalogued GPT route exactly as it is routed and billed."""
     pricing = route.pricing
     tiers = _context_tiers(pricing)
-    if route.ultrafast_pricing is not None:
-        tiers += _context_tiers(route.ultrafast_pricing, prefix="Ultrafast ")
+    ultrafast = route.current_ultrafast_pricing()
+    if ultrafast is not None:
+        tiers += _context_tiers(ultrafast, prefix="Ultrafast ")
     if route.endpoint_family == "runtime":
         region = get_settings().AWS_REGION
     else:
