@@ -24,6 +24,7 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 from opentelemetry import trace
 
+from app.services import param_compat
 from app.services.cache_scope import marker_text
 from app.services.request_errors import InvalidRequestError, reject_malformed
 from app.core.config import get_settings
@@ -760,12 +761,7 @@ class BedrockClient:
         without the consumer seeing partial metadata from a failed attempt.
         """
         use_converse = not self.is_anthropic_model(model_id)
-
-        if use_converse:
-            converse_params = self._build_converse_params(request, model_id)
-        else:
-            body = self._build_anthropic_body(request, model_id=model_id)
-            invoke_kwargs = self._build_invoke_kwargs(request, model_id)
+        call_kwargs = self._call_kwargs(request, model_id, use_converse)
 
         content_received = False
         buffer: list[BedrockStreamEvent] = []  # hold events until content arrives
@@ -788,14 +784,15 @@ class BedrockClient:
                 region_name=target_region,
                 config=self.config,
             ) as client:
-                if use_converse:
-                    response = await client.converse_stream(**converse_params)
-                    event_source = response["stream"]
-                else:
-                    response = await client.invoke_model_with_response_stream(
-                        body=json.dumps(body), **invoke_kwargs
-                    )
-                    event_source = response["body"]
+                method = (
+                    client.converse_stream
+                    if use_converse
+                    else client.invoke_model_with_response_stream
+                )
+                response = await self._call_with_param_recovery(
+                    method, request, model_id, use_converse, call_kwargs
+                )
+                event_source = response["stream" if use_converse else "body"]
 
                 logger.info(
                     "Bedrock streaming started (failover path)",
@@ -1272,6 +1269,14 @@ class BedrockClient:
                 )
                 body["thinking"] = {"type": "adaptive"}
 
+        # --- params this model rejected at runtime (self-learned) ---
+        if model_id:
+            learned = param_compat.unsupported(
+                BedrockClient.strip_inference_profile_prefix(model_id)
+            )
+            if learned:
+                param_compat.strip_anthropic_body(body, learned)
+
         # --- fields not supported by invoke_model — warn and skip ---
         if request.prompt_variables:
             logger.warning(
@@ -1481,6 +1486,13 @@ class BedrockClient:
         if request.performance_config:
             params["performanceConfig"] = request.performance_config
 
+        # --- params this model rejected at runtime (self-learned) ---
+        learned = param_compat.unsupported(
+            BedrockClient.strip_inference_profile_prefix(model_id)
+        )
+        if learned:
+            param_compat.strip_converse_params(params, learned)
+
         return params
 
     def _parse_converse_response(
@@ -1623,6 +1635,60 @@ class BedrockClient:
     # Public API
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Self-learning unsupported-param recovery
+    # ------------------------------------------------------------------
+
+    def _call_kwargs(
+        self, request: BedrockRequest, model_id: str, use_converse: bool
+    ) -> dict:
+        """Full kwargs for a bedrock-runtime call (converse* or invoke_model*)."""
+        if use_converse:
+            return self._build_converse_params(request, model_id)
+        body = self._build_anthropic_body(request, model_id=model_id)
+        return {
+            "body": json.dumps(body),
+            **self._build_invoke_kwargs(request, model_id),
+        }
+
+    @classmethod
+    def _learn_unsupported_param(cls, model_id: str, exc: ClientError) -> str | None:
+        """Return the droppable param a ValidationException says was rejected."""
+        error = exc.response.get("Error", {})
+        if error.get("Code") != "ValidationException":
+            return None
+        return param_compat.learn(
+            cls.strip_inference_profile_prefix(model_id),
+            error.get("Message", ""),
+        )
+
+    async def _call_with_param_recovery(
+        self,
+        method,
+        request: BedrockRequest,
+        model_id: str,
+        use_converse: bool,
+        kwargs: dict,
+    ):
+        """Call *method*; on "model doesn't support field X", drop X and retry.
+
+        Kwargs are rebuilt before the first call too, so a payload built
+        before another request learned a param still gets it stripped. Each
+        param is retried at most once per call, so the loop always ends.
+        """
+        if param_compat.unsupported(self.strip_inference_profile_prefix(model_id)):
+            kwargs = self._call_kwargs(request, model_id, use_converse)
+        tried: set[str] = set()
+        while True:
+            try:
+                return await method(**kwargs)
+            except ClientError as exc:
+                param = self._learn_unsupported_param(model_id, exc)
+                if param is None or param in tried:
+                    raise
+                tried.add(param)
+                kwargs = self._call_kwargs(request, model_id, use_converse)
+
     async def invoke(self, model_name: str, request: BedrockRequest) -> BedrockResponse:
         """
         Invoke Bedrock model with retry logic (async).
@@ -1649,8 +1715,8 @@ class BedrockClient:
         use_converse = not self.is_anthropic_model(model_id)
         api_name = "converse" if use_converse else "invoke_model"
 
+        call_kwargs = self._call_kwargs(request, model_id, use_converse)
         if use_converse:
-            converse_params = self._build_converse_params(request, model_id)
             logger.info(
                 "Using Converse API for non-Anthropic model",
                 extra={
@@ -1659,9 +1725,6 @@ class BedrockClient:
                     "region": target_region,
                 },
             )
-        else:
-            body = self._build_anthropic_body(request, model_id=model_id)
-            invoke_kwargs = self._build_invoke_kwargs(request, model_id)
 
         max_retries = 3
         base_delay = 1.0
@@ -1686,14 +1749,24 @@ class BedrockClient:
                         config=self.config,
                     ) as client:
                         if use_converse:
-                            response = await client.converse(**converse_params)
+                            response = await self._call_with_param_recovery(
+                                client.converse,
+                                request,
+                                model_id,
+                                use_converse,
+                                call_kwargs,
+                            )
                             duration = time.time() - start_time
                             bedrock_response = self._parse_converse_response(
                                 response, model_name
                             )
                         else:
-                            response = await client.invoke_model(
-                                body=json.dumps(body), **invoke_kwargs
+                            response = await self._call_with_param_recovery(
+                                client.invoke_model,
+                                request,
+                                model_id,
+                                use_converse,
+                                call_kwargs,
                             )
                             duration = time.time() - start_time
 
@@ -1972,8 +2045,8 @@ class BedrockClient:
         use_converse = not self.is_anthropic_model(model_id)
         api_name = "converse_stream" if use_converse else "invoke_model_stream"
 
+        call_kwargs = self._call_kwargs(request, model_id, use_converse)
         if use_converse:
-            converse_params = self._build_converse_params(request, model_id)
             logger.info(
                 "Using ConverseStream API for non-Anthropic model",
                 extra={
@@ -1982,9 +2055,6 @@ class BedrockClient:
                     "region": target_region,
                 },
             )
-        else:
-            body = self._build_anthropic_body(request, model_id=model_id)
-            invoke_kwargs = self._build_invoke_kwargs(request, model_id)
 
         max_retries = 4
         base_delay = 1.0
@@ -2010,12 +2080,15 @@ class BedrockClient:
                         region_name=target_region,
                         config=self.config,
                     ) as client:
-                        if use_converse:
-                            response = await client.converse_stream(**converse_params)
-                        else:
-                            response = await client.invoke_model_with_response_stream(
-                                body=json.dumps(body), **invoke_kwargs
-                            )
+                        response = await self._call_with_param_recovery(
+                            client.converse_stream
+                            if use_converse
+                            else client.invoke_model_with_response_stream,
+                            request,
+                            model_id,
+                            use_converse,
+                            call_kwargs,
+                        )
 
                         logger.info(
                             "Bedrock streaming started",
