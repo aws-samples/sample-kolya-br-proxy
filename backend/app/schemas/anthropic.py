@@ -4,13 +4,13 @@ Anthropic Messages API compatible request/response schemas.
 
 from typing import Any, Dict, List, Literal, Optional, Union
 
+import logging
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.schemas.common import ModelId
-from app.services.system_messages import (
-    TOOL_CHANGES_UNSUPPORTED,
-    has_tool_change_block,
-    stays_in_place,
-)
+from app.services.system_messages import stays_in_place, strip_tool_change_blocks
+
+logger = logging.getLogger(__name__)
 
 
 # --- Request schemas ---
@@ -277,9 +277,9 @@ class AnthropicMessagesRequest(BaseModel):
         it is: it is a per-turn setting (Bedrock's per-turn effort beta) that
         only applies at its position, and hoisting it would drop the setting.
 
-        ``tool_addition`` / ``tool_removal`` blocks are rejected: no backend
-        here takes them, and dropping them would leave a withdrawn tool
-        callable.
+        ``tool_addition`` / ``tool_removal`` blocks are removed (no backend
+        here takes them) and the declared tools stay available from the
+        first turn; see ``strip_tool_change_blocks``.
         """
         if not isinstance(data, dict):
             return data
@@ -292,8 +292,14 @@ class AnthropicMessagesRequest(BaseModel):
                 return msg.get(name)
             return getattr(msg, name, None)
 
-        if any(has_tool_change_block(field(msg, "content")) for msg in messages):
-            raise ValueError(TOOL_CHANGES_UNSUPPORTED)
+        messages, removed = strip_tool_change_blocks(messages)
+        if removed:
+            logger.info(
+                f"Removed {removed} tool_addition / tool_removal block(s): "
+                "InvokeModel doesn't take mid-conversation tool changes; "
+                "declared tools stay available"
+            )
+            data["messages"] = messages
 
         roles = [field(msg, "role") for msg in messages]
         in_place = stays_in_place(roles, data.get("model"))

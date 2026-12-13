@@ -28,15 +28,11 @@ _SUPPORTED_CLAUDE_PATTERNS = (
     "mythos-5-2",
 )
 
-# Mid-conversation tool changes. Claude on Bedrock InvokeModel doesn't take
-# them, and dropping them would leave a withdrawn tool callable.
+# Mid-conversation tool changes (beta). Claude on Bedrock InvokeModel
+# doesn't take them, so they are removed from the request and every tool
+# declared in ``tools`` stays available from the first turn (see
+# ``strip_tool_change_blocks``).
 TOOL_CHANGE_BLOCK_TYPES = frozenset({"tool_addition", "tool_removal"})
-
-TOOL_CHANGES_UNSUPPORTED = (
-    "tool_addition / tool_removal blocks (mid-conversation tool changes) are "
-    "not supported: Claude on Amazon Bedrock InvokeModel does not accept "
-    "them. Declare the tools in `tools` instead."
-)
 
 
 def supports_mid_conversation_system(model: str | None) -> bool:
@@ -125,16 +121,42 @@ def order_after_next_user(roles: Sequence[str]) -> List[int]:
     return order
 
 
-def has_tool_change_block(content) -> bool:
-    """Whether message *content* carries a tool_addition / tool_removal block."""
-    if not isinstance(content, list):
-        return False
-    for block in content:
-        block_type = (
-            block.get("type")
-            if isinstance(block, dict)
-            else getattr(block, "type", None)
-        )
-        if block_type in TOOL_CHANGE_BLOCK_TYPES:
-            return True
-    return False
+def strip_tool_change_blocks(messages: list) -> tuple[list, int]:
+    """Messages without tool_addition / tool_removal blocks, and how many went.
+
+    Claude Code declares deferred tools in ``tools`` (``defer_loading``) and
+    announces them with ``tool_addition`` when the API supports it. InvokeModel
+    doesn't, so the blocks are removed and the tools are loaded up front
+    instead (``defer_loading`` is dropped unless a tool search tool is in the
+    request). The tool list then never changes during the conversation,
+    which keeps the prompt cache and the replayed thinking blocks valid. A
+    tool the client withdrew stays declared; if the model calls it, the
+    client answers with an error, as Anthropic's docs recommend. A system
+    message left with no content and no ``output_config`` is dropped.
+    """
+    removed = 0
+    kept = []
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            kept.append(message)
+            continue
+        blocks = [
+            block
+            for block in content
+            if not (
+                isinstance(block, dict) and block.get("type") in TOOL_CHANGE_BLOCK_TYPES
+            )
+        ]
+        if len(blocks) == len(content):
+            kept.append(message)
+            continue
+        removed += len(content) - len(blocks)
+        if (
+            not blocks
+            and message.get("role") == "system"
+            and not message.get("output_config")
+        ):
+            continue
+        kept.append({**message, "content": blocks})
+    return kept, removed

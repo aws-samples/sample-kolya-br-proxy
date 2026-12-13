@@ -7,8 +7,9 @@ preserved thinking, every earlier thinking block fails the history check.
 Other models, and positions the API rejects, keep the old merge.
 """
 
+import json
+
 import pytest
-from pydantic import ValidationError
 
 from app.schemas.anthropic import AnthropicMessagesRequest
 from app.schemas.bedrock import BedrockMessage, BedrockRequest
@@ -135,7 +136,8 @@ def test_per_turn_effort_message_stays_everywhere():
 
 
 @pytest.mark.parametrize("block_type", ["tool_addition", "tool_removal"])
-def test_tool_changes_are_rejected_not_dropped(block_type):
+def test_tool_change_only_system_message_is_removed(block_type):
+    """Claude Code sends these; InvokeModel doesn't take them (no 422)."""
     messages = CONVERSATION[:3] + [
         {
             "role": "system",
@@ -144,8 +146,29 @@ def test_tool_changes_are_rejected_not_dropped(block_type):
             ],
         }
     ]
-    with pytest.raises(ValidationError, match="tool_addition / tool_removal"):
-        _anthropic(OPUS_55, messages)
+    request = _anthropic(OPUS_55, messages)
+    assert [m.role for m in request.messages] == ["user", "assistant", "user"]
+
+
+def test_tool_change_blocks_are_removed_and_text_kept():
+    messages = CONVERSATION[:3] + [
+        {
+            "role": "system",
+            "content": [
+                {"type": "text", "text": "Grep is available now."},
+                {
+                    "type": "tool_addition",
+                    "tool": {"type": "tool_reference", "name": "grep"},
+                },
+            ],
+        }
+    ]
+    body = _invoke_body(_anthropic(OPUS_55, messages), OPUS_55)
+    assert body["messages"][-1]["role"] == "system"
+    assert body["messages"][-1]["content"] == [
+        {"type": "text", "text": "Grep is available now."}
+    ]
+    assert "tool_addition" not in json.dumps(body)
 
 
 def test_fallback_to_a_model_without_support_merges_in_the_body():

@@ -560,7 +560,7 @@ Anthropic 路径将 `BedrockStreamEvent` 转回 Anthropic SSE 格式，本质上
 
 原因：合并会在每次出现新的 system 消息时改写提示词开头，整段提示词缓存要重写；在有 preserved thinking 的模型上（Opus 5.5、Sonnet 5.5、Haiku 5.5、Fable 5.1+），之前回传的 thinking 块都会通不过历史校验。留在原位时，新指令只是追加在末尾。
 
-带 `output_config`（单轮 effort）的 system 消息始终留在原位。`tool_addition` / `tool_removal` 块会返回 422：Bedrock InvokeModel 上的 Claude 不支持对话中途改工具，悄悄丢掉会让已撤回的工具仍然可用。
+带 `output_config`（单轮 effort）的 system 消息始终留在原位。`tool_addition` / `tool_removal` 块（Claude Code 用它们放出延迟加载的工具）会被去掉：Bedrock InvokeModel 上的 Claude 不支持对话中途改工具。只有请求里带 tool search 工具时才转发 `defer_loading`，否则延迟加载的工具从第一轮起就加载。这样整个对话里工具列表不变，提示词缓存和回传的 thinking 块都保持有效。已撤回的工具仍然在声明里；模型如果调用它，由客户端返回错误。
 
 ### 8.7 上游校验错误
 
