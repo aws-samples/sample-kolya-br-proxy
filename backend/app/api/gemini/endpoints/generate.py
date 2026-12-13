@@ -31,6 +31,7 @@ from app.models.usage import UsageRecord
 from app.services.background_tasks import BackgroundTaskManager
 from app.services.gemini_client import (
     build_gemini_url_and_headers,
+    gemini_output_tokens,
     is_gemini_configured,
 )
 from app.services.pricing import ModelPricing
@@ -270,7 +271,7 @@ async def generate_content(
     resp_data = resp.json()
     usage_meta = resp_data.get("usageMetadata") or {}
     prompt_tokens = usage_meta.get("promptTokenCount", 0)
-    completion_tokens = usage_meta.get("candidatesTokenCount", 0)
+    completion_tokens = gemini_output_tokens(usage_meta)
     cached_tokens = usage_meta.get("cachedContentTokenCount", 0)
 
     background_tasks.create_task(
@@ -420,9 +421,7 @@ async def _stream_proxy(
                             usage_meta = chunk_data.get("usageMetadata") or {}
                             if usage_meta.get("totalTokenCount"):
                                 prompt_tokens = usage_meta.get("promptTokenCount", 0)
-                                completion_tokens = usage_meta.get(
-                                    "candidatesTokenCount", 0
-                                )
+                                completion_tokens = gemini_output_tokens(usage_meta)
                                 cached_tokens = usage_meta.get(
                                     "cachedContentTokenCount", 0
                                 )

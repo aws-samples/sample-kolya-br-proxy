@@ -423,6 +423,8 @@ async def stream_anthropic_messages(
     usage_recorded = False
     usage_fallback = StreamUsageFallback()
 
+    served = {"model": model}
+
     def _record_stream_usage():
         """Record usage once, from the tokens accumulated so far.
 
@@ -457,7 +459,9 @@ async def stream_anthropic_messages(
             record_usage(
                 token_id=token.id,
                 user_id=token.user_id,
-                model=model,
+                # The model that served the stream (Level 2 failover may
+                # have switched), so the tokens are priced at its rates.
+                model=served["model"],
                 request_id=request_id,
                 prompt_tokens=total_input,
                 completion_tokens=total_output,
@@ -496,6 +500,7 @@ async def stream_anthropic_messages(
             if event.actual_model and not actual_model_emitted:
                 yield f": x-actual-model {event.actual_model}\n\n"
                 actual_model_emitted = True
+                served["model"] = event.actual_model
             # Check client disconnect
             current_time = time.time()
             if http_request and current_time - last_heartbeat > 1.0:
@@ -998,9 +1003,18 @@ async def _stream_gemini_as_anthropic(
             )
 
         # Send message_delta with usage
+        # Input and cache usage are only known at the end of the stream, so
+        # they go here (message_start had zeros); clients that track context
+        # and cost read the final message_delta usage.
+        final_usage = {
+            "input_tokens": max(0, total_prompt_tokens - total_cached_tokens),
+            "output_tokens": total_completion_tokens,
+        }
+        if total_cached_tokens:
+            final_usage["cache_read_input_tokens"] = total_cached_tokens
         yield (
             "event: message_delta\n"
-            f"data: {_json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': {'output_tokens': total_completion_tokens}})}\n\n"
+            f"data: {_json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': final_usage})}\n\n"
         )
 
         # Send message_stop
@@ -1654,9 +1668,23 @@ async def _stream_mantle_as_anthropic(
                 "event: content_block_stop\n"
                 f"data: {_json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n"
             )
+        # Input and cache usage are only known at the end of the stream, so
+        # they go here (message_start had zeros); clients that track context
+        # and cost read the final message_delta usage.
+        final_usage = {
+            "input_tokens": max(
+                0,
+                total_prompt_tokens - total_cached_tokens - total_cache_write_tokens,
+            ),
+            "output_tokens": total_completion_tokens,
+        }
+        if total_cached_tokens:
+            final_usage["cache_read_input_tokens"] = total_cached_tokens
+        if total_cache_write_tokens:
+            final_usage["cache_creation_input_tokens"] = total_cache_write_tokens
         yield (
             "event: message_delta\n"
-            f"data: {_json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': {'output_tokens': total_completion_tokens}})}\n\n"
+            f"data: {_json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': final_usage})}\n\n"
         )
         yield (
             f"event: message_stop\ndata: {_json.dumps({'type': 'message_stop'})}\n\n"

@@ -504,10 +504,27 @@ def _gemini_parts_to_openai(
     )
 
 
+def gemini_output_tokens(usage_meta: Dict[str, Any]) -> int:
+    """Output tokens Google bills: response candidates plus thinking.
+
+    ``candidatesTokenCount`` leaves thinking out (``thoughtsTokenCount``);
+    ``totalTokenCount`` is prompt + tool-use prompt + thoughts + candidates.
+    """
+    return _token_count(usage_meta.get("candidatesTokenCount")) + _token_count(
+        usage_meta.get("thoughtsTokenCount")
+    )
+
+
 def _build_usage(usage_meta: Dict[str, Any]) -> Dict[str, Any]:
-    """Build an OpenAI usage dict from a Gemini usageMetadata object."""
+    """Build an OpenAI usage dict from a Gemini usageMetadata object.
+
+    ``completion_tokens`` includes thinking tokens, as OpenAI counts
+    reasoning tokens, and they are broken out in
+    ``completion_tokens_details.reasoning_tokens``.
+    """
     prompt = usage_meta.get("promptTokenCount", 0)
-    completion = usage_meta.get("candidatesTokenCount", 0)
+    completion = gemini_output_tokens(usage_meta)
+    thoughts = _token_count(usage_meta.get("thoughtsTokenCount"))
     total = usage_meta.get("totalTokenCount", prompt + completion)
     cached = usage_meta.get("cachedContentTokenCount", 0)
     usage: Dict[str, Any] = {
@@ -517,6 +534,8 @@ def _build_usage(usage_meta: Dict[str, Any]) -> Dict[str, Any]:
     }
     if cached:
         usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    if thoughts:
+        usage["completion_tokens_details"] = {"reasoning_tokens": thoughts}
     return usage
 
 
