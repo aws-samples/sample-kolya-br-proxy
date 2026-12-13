@@ -67,7 +67,7 @@
       "@humanfs/node": ">=0.16.8",
       "postcss-selector-parser": ">=7.1.6",
       "nanoid": ">=3.3.18",
-      "minimatch@>=7.0.0 <11.0.1": ">=11.0.1 <12"
+      "minimatch@>=7.0.0 <11.0.8": ">=11.0.8 <12"
     }
   },
   "devDependencies": {
