@@ -67,12 +67,16 @@ dependencies = [
 # semgrep also pins the OpenTelemetry SDK line (~=1.37), which holds the
 # production opentelemetry-api on a version with CVE-2026-114603 (fixed in
 # 1.45.1). semgrep only uses it for optional tracing; lift the pin.
+# semgrep also pins wcmatch~=8.3, which has a polynomial-time ReDoS on
+# multi-star patterns (GHSA-53pm-wgxf-c6qf, fixed in 11.2). semgrep only
+# calls glob.globmatch(path, pattern, GLOBSTAR | DOTGLOB), unchanged in 11.x.
 override-dependencies = [
     "click>=8.3.3,<9",
     "mcp>=1.28.1",
     "opentelemetry-api>=1.45.1",
     "opentelemetry-sdk>=1.45.1",
     "opentelemetry-exporter-otlp-proto-http>=1.45.1",
+    "wcmatch>=11.2",
 ]
 
 [dependency-groups]
