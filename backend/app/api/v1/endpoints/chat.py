@@ -985,11 +985,8 @@ async def stream_chat_completion(
                 # Track content block start
                 if event.index is not None:
                     if event.content_block and event.content_block.type == "thinking":
-                        # Skip thinking blocks (not compatible with OpenAI format)
+                        # Its deltas stream as reasoning_content.
                         thinking_blocks.add(event.index)
-                        logger.debug(
-                            f"Skipping thinking content block at index {event.index}"
-                        )
                         continue
                     if event.content_block and event.content_block.type == "tool_use":
                         # Initialize tool use block
@@ -1018,10 +1015,27 @@ async def stream_chat_completion(
                         last_heartbeat = current_time
 
             elif event.type == "content_block_delta":
-                # Skip deltas for thinking blocks (still billed as output)
-                if event.index is not None and event.index in thinking_blocks:
-                    if event.delta:
-                        usage_fallback.add_output(event.delta.get("thinking"))
+                # Thinking (Claude) and reasoning (Converse) stream as
+                # reasoning_content; signatures stay server-side.
+                reasoning_text = None
+                if event.delta:
+                    if event.index is not None and event.index in thinking_blocks:
+                        reasoning_text = event.delta.get("thinking")
+                    else:
+                        reasoning_text = event.delta.get("reasoning")
+                if reasoning_text is not None or (
+                    event.index is not None and event.index in thinking_blocks
+                ):
+                    if reasoning_text:
+                        usage_fallback.add_output(reasoning_text)
+                        if ttft is None:
+                            ttft = time.time() - start_time
+                        yield ResponseTranslator.create_stream_chunk(
+                            request_id=request_id,
+                            model=model,
+                            reasoning_content=reasoning_text,
+                        )
+                        last_heartbeat = current_time
                     continue
                 # Measure time to first content token
                 if ttft is None:

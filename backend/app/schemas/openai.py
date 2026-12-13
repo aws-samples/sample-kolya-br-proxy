@@ -48,6 +48,9 @@ class ChatMessage(BaseModel):
     name: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = None
     tool_call_id: Optional[str] = None  # For tool role messages
+    # Model reasoning (Claude thinking, Converse reasoningContent) on
+    # responses; ignored when a client sends it back.
+    reasoning_content: Optional[str] = None
 
     @field_validator("role", mode="before")
     @classmethod

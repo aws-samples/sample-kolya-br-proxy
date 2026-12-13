@@ -524,6 +524,7 @@ async def stream_anthropic_messages(
                     event.delta.get("text")
                     or event.delta.get("thinking")
                     or event.delta.get("partial_json")
+                    or event.delta.get("reasoning")
                 )
             elif event.type == "message_delta" and event.usage:
                 usage_fallback.final_usage_seen = True
@@ -1405,8 +1406,8 @@ def _openai_response_to_anthropic_content(
             }
         )
 
-    if not content:
-        content.append({"type": "text", "text": ""})
+    # An empty reply stays empty (as Claude returns it): an empty text block
+    # is rejected when the client replays this turn, e.g. to Claude.
     if message.get("tool_calls"):
         stop_reason = "tool_use"
     else:

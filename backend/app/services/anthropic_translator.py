@@ -385,7 +385,9 @@ class AnthropicResponseTranslator:
 
         for block in bedrock_response.content:
             if block.type == "text" and block.text:
-                content.append(AnthropicResponseTextContent(text=block.text))
+                citations = (block.model_extra or {}).get("citations")
+                extra = {"citations": citations} if citations else {}
+                content.append(AnthropicResponseTextContent(text=block.text, **extra))
             elif block.type == "tool_use":
                 content.append(
                     AnthropicResponseToolUseContent(
@@ -407,6 +409,11 @@ class AnthropicResponseTranslator:
                     content.append(
                         AnthropicResponseRedactedThinkingContent(data=block.data)
                     )
+            elif block.type not in ("text", "reasoning"):
+                # Block types this gateway doesn't model: returned as sent.
+                # ("reasoning" is a non-Claude model's reasoning from
+                # Converse; as a block it would be replayed and rejected.)
+                content.append(block.model_dump(exclude_none=True))
 
         usage = AnthropicUsage(
             input_tokens=bedrock_response.usage.input_tokens or 0,
@@ -417,6 +424,9 @@ class AnthropicResponseTranslator:
             or None,
         )
 
+        extra = {}
+        if bedrock_response.input_transformations is not None:
+            extra["input_transformations"] = bedrock_response.input_transformations
         return AnthropicMessagesResponse(
             id=bedrock_response.id or request_id,
             content=content,
@@ -424,6 +434,7 @@ class AnthropicResponseTranslator:
             stop_reason=bedrock_response.stop_reason,
             stop_sequence=bedrock_response.stop_sequence,
             usage=usage,
+            **extra,
         )
 
     @staticmethod
@@ -510,15 +521,11 @@ class AnthropicResponseTranslator:
             content_block: dict[str, Any] = {}
             if event.content_block:
                 if isinstance(event.content_block, dict):
-                    content_block = event.content_block
+                    content_block = dict(event.content_block)
                 else:
-                    content_block = {
-                        "type": event.content_block.type,
-                    }
-                    if event.content_block.id:
-                        content_block["id"] = event.content_block.id
-                    if event.content_block.name:
-                        content_block["name"] = event.content_block.name
+                    # Every field of the block as Claude sent it
+                    # (redacted_thinking ``data``, newer block types).
+                    content_block = event.content_block.model_dump(exclude_none=True)
 
                 # Add default fields based on type
                 block_type = content_block.get("type", "text")
@@ -537,6 +544,11 @@ class AnthropicResponseTranslator:
             results.append(f"event: content_block_start\ndata: {json.dumps(data)}\n\n")
 
         elif event.type == "content_block_delta":
+            if event.delta and "reasoning" in event.delta:
+                # A non-Claude model's reasoning (Converse): Chat clients get
+                # it as reasoning_content; Messages clients don't get it as a
+                # block they would replay.
+                return results
             delta = {}
             if event.delta:
                 if "text" in event.delta:
@@ -556,6 +568,9 @@ class AnthropicResponseTranslator:
                         "type": "signature_delta",
                         "signature": event.delta["signature"],
                     }
+                elif isinstance(event.delta.get("raw"), dict):
+                    # citations_delta and newer delta types, as sent.
+                    delta = event.delta["raw"]
 
             data = {
                 "type": "content_block_delta",
@@ -596,12 +611,13 @@ class AnthropicResponseTranslator:
                     )
 
             stop_reason = event.delta.get("stop_reason") if event.delta else None
+            stop_sequence = event.delta.get("stop_sequence") if event.delta else None
 
             usage_dict = {"output_tokens": accumulated_usage.get("output_tokens", 0)}
 
             data = {
                 "type": "message_delta",
-                "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                "delta": {"stop_reason": stop_reason, "stop_sequence": stop_sequence},
                 "usage": usage_dict,
             }
             results.append(f"event: message_delta\ndata: {json.dumps(data)}\n\n")

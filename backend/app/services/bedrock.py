@@ -713,6 +713,7 @@ class BedrockClient:
                 event.delta.get("text")
                 or event.delta.get("partial_json")
                 or event.delta.get("thinking")
+                or event.delta.get("reasoning")
             )
         return False
 
@@ -1373,9 +1374,15 @@ class BedrockClient:
                 logger.info(
                     "No-sampling model: converting thinking.budget_tokens to type=adaptive"
                 )
-                # Keep display / block_binding; only the budget goes.
+                # Keep display / block_binding; only the budget goes. A
+                # budget request expects to see its reasoning (summarized is
+                # the default on the models that take budgets), while
+                # adaptive defaults to "omitted" - empty thinking text - on
+                # these models, so a client that never set display keeps
+                # seeing it after a model switch.
                 body["thinking"] = {
                     "type": "adaptive",
+                    "display": "summarized",
                     **{
                         key: value
                         for key, value in thinking_cfg.items()
@@ -1653,6 +1660,15 @@ class BedrockClient:
                 content_blocks.append(
                     BedrockContentBlock(type="text", text=item["text"])
                 )
+            elif "reasoningContent" in item:
+                # DeepSeek R1, gpt-oss, Nova reasoning. Kept as "reasoning",
+                # not "thinking": it is shown to Chat clients, and never
+                # becomes a thinking block a client could replay to Claude.
+                text = (item["reasoningContent"].get("reasoningText") or {}).get("text")
+                if text:
+                    content_blocks.append(
+                        BedrockContentBlock(type="reasoning", text=text)
+                    )
             elif "toolUse" in item:
                 tu = item["toolUse"]
                 content_blocks.append(
@@ -1743,6 +1759,14 @@ class BedrockClient:
                     index=index,
                     delta={"partial_json": delta["toolUse"].get("input", "")},
                 )
+            elif isinstance(delta.get("reasoningContent"), dict):
+                text = delta["reasoningContent"].get("text")
+                if text:
+                    return BedrockStreamEvent(
+                        type="content_block_delta",
+                        index=index,
+                        delta={"reasoning": text},
+                    )
 
         if "contentBlockStop" in event:
             data = event["contentBlockStop"]
@@ -1917,40 +1941,21 @@ class BedrockClient:
                             # Parse Anthropic Messages API response
                             response_body = json.loads(await response["body"].read())
 
-                            # Build content blocks
+                            # Build content blocks. Every block is kept as
+                            # Claude sent it (citations, block types added
+                            # later): a client replays assistant turns, and
+                            # a block that comes back changed or missing
+                            # fails the thinking history check.
                             content_blocks = []
                             for item in response_body.get("content", []):
-                                block_type = item.get("type")
-                                if block_type == "text":
-                                    content_blocks.append(
-                                        BedrockContentBlock(
-                                            type="text", text=item["text"]
-                                        )
-                                    )
-                                elif block_type == "tool_use":
-                                    content_blocks.append(
-                                        BedrockContentBlock(
-                                            type="tool_use",
-                                            id=item.get("id"),
-                                            name=item.get("name"),
-                                            input=item.get("input"),
-                                        )
-                                    )
-                                elif block_type == "thinking":
-                                    content_blocks.append(
-                                        BedrockContentBlock(
-                                            type="thinking",
-                                            thinking=item.get("thinking", ""),
-                                            signature=item.get("signature"),
-                                        )
-                                    )
-                                elif block_type == "redacted_thinking":
-                                    content_blocks.append(
-                                        BedrockContentBlock(
-                                            type="redacted_thinking",
-                                            data=item.get("data", ""),
-                                        )
-                                    )
+                                if not isinstance(item, dict) or not item.get("type"):
+                                    continue
+                                block = dict(item)
+                                if block["type"] == "thinking":
+                                    block.setdefault("thinking", "")
+                                elif block["type"] == "redacted_thinking":
+                                    block.setdefault("data", "")
+                                content_blocks.append(BedrockContentBlock(**block))
 
                             # Usage — Anthropic format uses snake_case
                             usage_data = response_body.get("usage", {})
@@ -1977,7 +1982,11 @@ class BedrockClient:
                                 stop_reason=response_body.get(
                                     "stop_reason", "end_turn"
                                 ),
+                                stop_sequence=response_body.get("stop_sequence"),
                                 usage=usage,
+                                input_transformations=response_body.get(
+                                    "input_transformations"
+                                ),
                             )
 
                         span.set_attribute(
@@ -2405,31 +2414,19 @@ class BedrockClient:
 
         elif event_type == "content_block_start":
             index = event.get("index", 0)
-            content_block = event.get("content_block", {})
-            block_type = content_block.get("type", "text")
-
-            if block_type == "tool_use":
-                return BedrockStreamEvent(
-                    type="content_block_start",
-                    index=index,
-                    content_block={
-                        "type": "tool_use",
-                        "id": content_block.get("id", ""),
-                        "name": content_block.get("name", ""),
-                    },
-                )
-            elif block_type == "thinking":
-                return BedrockStreamEvent(
-                    type="content_block_start",
-                    index=index,
-                    content_block={"type": "thinking"},
-                )
-            else:
-                return BedrockStreamEvent(
-                    type="content_block_start",
-                    index=index,
-                    content_block={"type": "text"},
-                )
+            content_block = dict(event.get("content_block") or {})
+            content_block.setdefault("type", "text")
+            if content_block["type"] == "tool_use":
+                content_block.setdefault("id", "")
+                content_block.setdefault("name", "")
+            # Every block type goes through as sent: a redacted_thinking
+            # block carries its encrypted ``data`` here and nowhere else, and
+            # rewriting it (or a newer block type) as text loses it.
+            return BedrockStreamEvent(
+                type="content_block_start",
+                index=index,
+                content_block=content_block,
+            )
 
         elif event_type == "content_block_delta":
             index = event.get("index", 0)
@@ -2460,6 +2457,14 @@ class BedrockClient:
                     index=index,
                     delta={"signature": delta.get("signature", "")},
                 )
+            elif delta_type:
+                # citations_delta and delta types added later: forwarded
+                # unchanged to Messages clients, ignored by Chat clients.
+                return BedrockStreamEvent(
+                    type="content_block_delta",
+                    index=index,
+                    delta={"raw": delta},
+                )
 
         elif event_type == "content_block_stop":
             return BedrockStreamEvent(
@@ -2472,7 +2477,10 @@ class BedrockClient:
             usage_data = event.get("usage", {})
             return BedrockStreamEvent(
                 type="message_delta",
-                delta={"stop_reason": delta.get("stop_reason", "end_turn")},
+                delta={
+                    "stop_reason": delta.get("stop_reason", "end_turn"),
+                    "stop_sequence": delta.get("stop_sequence"),
+                },
                 usage=BedrockUsage(
                     input_tokens=0,
                     output_tokens=usage_data.get("output_tokens", 0),
