@@ -585,3 +585,7 @@ Note this does **not** apply to inline `cache_control` markers inside message/sy
 ### Scope
 
 Auto-injection only applies to Anthropic models (routed via `invoke_model`). Non-Anthropic models using the Converse API are unaffected.
+
+### Per-key Cache Scope
+
+All API keys share the gateway's AWS account, and Bedrock's prompt cache is per account. With `PROMPT_CACHE_TENANT_ISOLATION` on, every Claude request gets a key-specific `[cache scope …]` text block at the head of `system`, so cached prefixes never match across keys. The marker is added to **every** request, whether or not it carries a breakpoint: a system prompt that gained the marker only once breakpoints appeared would change between turns, rewriting the cache and invalidating replayed thinking blocks. A client breakpoint on `tools` is moved onto the marker block itself, which caches the tools plus the marker and nothing after it.

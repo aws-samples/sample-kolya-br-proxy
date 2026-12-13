@@ -43,6 +43,7 @@ from app.services.gemini_client import (
     extract_cached_tokens,
     extract_cached_tokens_from_chunk,
 )
+from app.services.request_errors import bedrock_error_message
 from app.services.mantle_client import (
     MantleClient,
     extract_cache_write_tokens as _mantle_extract_cache_write_tokens,
@@ -401,17 +402,10 @@ async def create_chat_completion(
             "ModelNotReadyException": 503,
             "ServiceUnavailableException": 503,
         }
-        safe_messages = {
-            "ValidationException": "Invalid request parameters",
-            "AccessDeniedException": "Access denied to the requested model",
-            "ThrottlingException": "Rate limit exceeded, please retry later",
-            "ModelNotReadyException": "Model is temporarily unavailable",
-            "ServiceUnavailableException": "Service temporarily unavailable",
-        }
         status_code = status_map.get(error_code, 502)
         raise HTTPException(
             status_code=status_code,
-            detail=safe_messages.get(error_code, "Upstream service error"),
+            detail=bedrock_error_message(error_code, error_message),
         )
     except Exception as e:
         logger.error(
@@ -1175,16 +1169,9 @@ async def stream_chat_completion(
             f"Bedrock streaming error: model={model}, request_id={request_id}, "
             f"code={error_code}, message={error_message}",
         )
-        safe_messages = {
-            "ValidationException": "Invalid request parameters",
-            "AccessDeniedException": "Access denied to the requested model",
-            "ThrottlingException": "Rate limit exceeded, please retry later",
-            "ModelNotReadyException": "Model is temporarily unavailable",
-            "ServiceUnavailableException": "Service temporarily unavailable",
-        }
         error_response = ErrorResponse(
             error=ErrorDetail(
-                message=safe_messages.get(error_code, "Upstream service error"),
+                message=bedrock_error_message(error_code, error_message),
                 type=error_code,
                 code=error_code,
             )

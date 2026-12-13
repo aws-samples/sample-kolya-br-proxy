@@ -101,7 +101,7 @@ sequenceDiagram
 
 | OpenAI 消息 | BedrockMessage | 说明 |
 |---|---|---|
-| `role: "system"` | 提取到 `BedrockRequest.system`（顶层字符串） | 所有 system / developer 消息按顺序拼接 |
+| `role: "system"` | 提取到 `BedrockRequest.system`（顶层字符串） | 开头的 system / developer 消息按顺序拼接；对话中途的，在支持的 Claude 模型上留在原位，见 [8.6](#86-对话中途的-system-消息) |
 | `role: "user"`（字符串内容） | `role: "user", content: "..."` | 直接传递 |
 | `role: "user"`（数组内容） | `role: "user", content: [BedrockContentPart...]` | 多模态：文本 + 图片 |
 | `role: "assistant"`（纯文本） | `role: "assistant", content: "..."` | 直接传递 |
@@ -544,6 +544,25 @@ Anthropic 路径将 `BedrockStreamEvent` 转回 Anthropic SSE 格式，本质上
 | `content_block_stop` | `event: content_block_stop` | 直接映射 |
 | `message_delta` | `event: message_delta` | `stop_reason` 保留（无映射） |
 | `message_stop` | `event: message_stop` | 无 `[DONE]` 标记 |
+
+### 8.6 对话中途的 system 消息
+
+`messages` 里的 `role: "system"` 消息（以及 OpenAI 在第一轮之后的 `system` / `developer` 消息），同时满足下面两条时，**按客户端放的位置**发给 Claude：
+
+- 模型在 InvokeModel 上支持对话中途的 system 消息：Claude Opus 4.8、Opus 5、Opus 5.5、Sonnet 5.5、Haiku 5.5、Fable 5.x、Mythos 5.1 / 5.2（不含 Sonnet 5，不含 ARN 形式的模型 ID）；
+- 位置是 API 接受的：紧跟在 `user` 之后，后面是 `assistant` 或已是最后一条。
+
+`/v1/chat/completions` 上，紧挨在 user 消息前面的 system / developer 消息会移到这条 user 消息后面（`[assistant, developer, user]` → `[assistant, user, developer]`），这是 API 接受的最近位置；之后每次请求都按同样方式排列。
+
+其他情况（开头的 system 消息、别的位置、别的模型）仍然合并进顶层 `system`。如果请求降级到不支持的模型，`_build_anthropic_body` 会在那里合并。
+
+原因：合并会在每次出现新的 system 消息时改写提示词开头，整段提示词缓存要重写；在有 preserved thinking 的模型上（Opus 5.5、Sonnet 5.5、Haiku 5.5、Fable 5.1+），之前回传的 thinking 块都会通不过历史校验。留在原位时，新指令只是追加在末尾。
+
+带 `output_config`（单轮 effort）的 system 消息始终留在原位。`tool_addition` / `tool_removal` 块会返回 422：Bedrock InvokeModel 上的 Claude 不支持对话中途改工具，悄悄丢掉会让已撤回的工具仍然可用。
+
+### 8.7 上游校验错误
+
+Bedrock 的 `ValidationException` 会把原因返回给客户端（`Invalid request parameters: <原因>`），客户端能看出是哪个字段、哪个块或哪项 thinking 校验没通过。ARN 和 12 位 AWS 账号 ID 会被遮掉，原因最长 500 字符。其他 Bedrock 错误码仍返回固定文案。
 
 ---
 

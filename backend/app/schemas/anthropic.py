@@ -6,6 +6,11 @@ from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.schemas.common import ModelId
+from app.services.system_messages import (
+    TOOL_CHANGES_UNSUPPORTED,
+    has_tool_change_block,
+    stays_in_place,
+)
 
 
 # --- Request schemas ---
@@ -172,10 +177,10 @@ class AnthropicMessage(BaseModel):
     Some clients (notably Claude Code) inject a ``system`` message into the
     ``messages`` array instead of the top-level ``system`` field. ``role``
     accepts ``system`` so those requests parse; ``AnthropicMessagesRequest``
-    then hoists such messages into the top-level ``system`` field. The one
-    exception is a system message that carries ``output_config`` (per-turn
-    effort, a Bedrock beta): it only means something where the client put it,
-    so it stays in ``messages``.
+    then leaves it in place for Claude models that read mid-conversation
+    system messages, and hoists it into the top-level ``system`` field
+    otherwise. A system message that carries ``output_config`` (per-turn
+    effort, a Bedrock beta) always stays in ``messages``.
     """
 
     role: Literal["user", "assistant", "system"]
@@ -257,16 +262,24 @@ class AnthropicMessagesRequest(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _hoist_system_messages(cls, data: Any) -> Any:
-        """Move ``system`` role messages into the top-level ``system`` field.
+        """Move ``system`` role messages that can't stay into top-level ``system``.
 
         Some clients (e.g. Claude Code) put a ``system`` message inside the
-        ``messages`` array rather than the top-level ``system`` field, which
-        older models reject. To stay compatible, pull those out and prepend
-        their text to ``system``.
+        ``messages`` array rather than the top-level ``system`` field. A
+        Claude model that supports mid-conversation system messages reads it
+        where it is, and leaving it there keeps the cached prefix and the
+        replayed thinking blocks valid (``app.services.system_messages``).
+        Everywhere else - other models, or a position the API rejects (first
+        in the array, right before a ``user`` turn) - pull it out and prepend
+        its text to ``system``.
 
-        A system message that carries ``output_config`` stays where it is:
-        it is a per-turn setting (Bedrock's per-turn effort beta) that only
-        applies at its position, and hoisting it would drop the setting.
+        A system message that carries ``output_config`` always stays where
+        it is: it is a per-turn setting (Bedrock's per-turn effort beta) that
+        only applies at its position, and hoisting it would drop the setting.
+
+        ``tool_addition`` / ``tool_removal`` blocks are rejected: no backend
+        here takes them, and dropping them would leave a withdrawn tool
+        callable.
         """
         if not isinstance(data, dict):
             return data
@@ -274,13 +287,25 @@ class AnthropicMessagesRequest(BaseModel):
         if not isinstance(messages, list):
             return data
 
+        def field(msg: Any, name: str) -> Any:
+            if isinstance(msg, dict):
+                return msg.get(name)
+            return getattr(msg, name, None)
+
+        if any(has_tool_change_block(field(msg, "content")) for msg in messages):
+            raise ValueError(TOOL_CHANGES_UNSUPPORTED)
+
+        roles = [field(msg, "role") for msg in messages]
+        in_place = stays_in_place(roles, data.get("model"))
+
         system_contents: List[Any] = []
         kept: List[Any] = []
-        for msg in messages:
+        for index, msg in enumerate(messages):
             if (
                 isinstance(msg, dict)
                 and msg.get("role") == "system"
                 and not msg.get("output_config")
+                and not in_place[index]
             ):
                 system_contents.append(msg.get("content"))
             else:
