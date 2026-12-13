@@ -101,7 +101,9 @@ def test_anthropic_images_tools_and_results_survive_responses_translation():
     assert body["tools"][0]["name"] == "lookup"
     assert body["tools"][0]["strict"] is True
     assert body["tool_choice"] == {"type": "function", "name": "lookup"}
-    assert body["prompt_cache_options"] == {"mode": "explicit"}
+    # A conversation (tool round trip) keeps implicit caching and its
+    # lookback; the client's breakpoint is added on top.
+    assert "prompt_cache_options" not in body
 
 
 def test_url_images_and_multimodal_tool_results_survive_translation():

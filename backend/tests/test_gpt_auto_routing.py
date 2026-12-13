@@ -115,8 +115,10 @@ async def test_global_profile_is_not_authorized_by_us_profile_grant():
     assert caught.value.status_code == 403
 
 
-@pytest.mark.asyncio
-async def test_unsupported_cache_marker_returns_clear_400():
+def test_unsupported_cache_marker_is_dropped_before_the_upstream_call():
+    """GPT-5.4 has implicit caching only: the marker goes, the request stays."""
+    from app.services.mantle_client import _openai_to_responses
+
     request = ChatCompletionRequest.model_validate(
         {
             "model": "openai.gpt-5.4",
@@ -134,19 +136,6 @@ async def test_unsupported_cache_marker_returns_clear_400():
             ],
         }
     )
-    token = SimpleNamespace(id="tok", user_id="usr", token_metadata=None)
-    db = _db_with_models(["openai.gpt-5.4"])
-
-    @asynccontextmanager
-    async def fake_scope():
-        yield db
-
-    with (
-        patch("app.services.quota.enforce_quota", new=AsyncMock()),
-        patch.object(chat_module, "session_scope", fake_scope),
-        pytest.raises(HTTPException) as caught,
-    ):
-        await chat_module.create_chat_completion(request, _http_request(), token=token)
-
-    assert caught.value.status_code == 400
-    assert "does not support explicit prompt caching" in caught.value.detail
+    body = _openai_to_responses(request.model_dump(exclude_none=True))
+    assert body["input"][0]["content"][0] == {"type": "input_text", "text": "prefix"}
+    assert "prompt_cache_options" not in body

@@ -9,6 +9,7 @@ from decimal import Decimal
 import pytest
 
 from app.services.mantle_client import (
+    _openai_to_responses,
     MantleClient,
     PromptCacheValidationError,
     validate_native_responses_cache,
@@ -217,10 +218,11 @@ def test_chat_text_breakpoint_is_accepted():
     validate_responses_cache_markers(_chat({"type": "text", "text": "hi"}))
 
 
-def test_chat_image_breakpoint_is_rejected():
-    with pytest.raises(PromptCacheValidationError, match="input_image"):
-        validate_responses_cache_markers(
-            _chat(
-                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
-            )
-        )
+def test_chat_image_breakpoint_is_dropped_not_rejected():
+    payload = _chat(
+        {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+    )
+    validate_responses_cache_markers(payload)
+    body = _openai_to_responses(payload)
+    assert "prompt_cache_breakpoint" not in str(body["input"])
+    assert "prompt_cache_options" not in body

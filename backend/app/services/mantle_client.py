@@ -89,59 +89,87 @@ def _check_breakpoint_capability(model: str, content_type: str) -> None:
         )
 
 
-def validate_responses_cache_markers(payload: Dict[str, Any]) -> None:
-    """Reject markers the exact target model cannot honour.
+def _breakpoint_allowed(model: str, content_type: str) -> bool:
+    route = resolve_gpt_route(model)
+    allowed = route.prompt_cache.explicit_content_types if route else frozenset()
+    return content_type in allowed
 
-    Checks the breakpoint count, assistant/tool placement, and — per the GPT
-    catalog — whether the model supports explicit caching on that content
-    type. Raising here (before any upstream call or stream) gives the client a
-    clear 4xx instead of a silently dropped marker.
+
+def validate_responses_cache_markers(payload: Dict[str, Any]) -> None:
+    """Reject what a translated (Chat / Messages) request can't send at all.
+
+    Checks the service tier and the breakpoint count. Markers the exact model
+    can't honour are not an error here: ``prune_responses_cache_markers``
+    drops them, because Chat and Anthropic clients place ``cache_control``
+    for Claude (on tool results, assistant turns, tool definitions) and a
+    cache hint must not fail the request. The native ``/v1/responses``
+    endpoint stays strict (``validate_native_responses_cache``).
     """
     model = payload.get("model", "")
     validate_service_tier(model, payload.get("service_tier"))
-    breakpoint_count = 0
-    for message in payload.get("messages") or []:
-        if not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if not isinstance(content, list):
-            continue
-        marked_parts = [
-            part
-            for part in content
-            if isinstance(part, dict) and part.get("cache_control")
-        ]
-        breakpoint_count += len(marked_parts)
-        if marked_parts and message.get("role") == "assistant":
-            raise PromptCacheValidationError(
-                "Explicit prompt cache breakpoints are not supported "
-                "on assistant content for Responses API models"
-            )
-        if marked_parts and message.get("role") == "tool":
-            raise PromptCacheValidationError(
-                "Explicit prompt cache breakpoints are not supported inside "
-                "tool results; place the breakpoint on a preceding text block"
-            )
-        for part in marked_parts:
-            content_type = _CHAT_PART_TO_RESPONSES_TYPE.get(str(part.get("type", "")))
-            if content_type is None:
-                raise PromptCacheValidationError(
-                    "Explicit prompt cache breakpoints are not supported on "
-                    f"{part.get('type', 'unknown')} content parts"
-                )
-            _check_breakpoint_capability(model, content_type)
-
-    for tool in payload.get("tools") or []:
-        if isinstance(tool, dict) and tool.get("cache_control"):
-            raise PromptCacheValidationError(
-                "Explicit prompt cache breakpoints are not supported directly on tool "
-                "definitions; place the breakpoint on a following text or image block"
-            )
-
+    breakpoint_count = sum(
+        1
+        for message in payload.get("messages") or []
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for part in message["content"]
+        if isinstance(part, dict) and part.get("cache_control")
+    )
     if breakpoint_count > 4:
         raise PromptCacheValidationError(
             "At most 4 prompt cache breakpoints are allowed"
         )
+
+
+def prune_responses_cache_markers(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy of *payload* without the markers the exact model can't honour.
+
+    Kept: markers on user / system text and images, and on tool-result
+    text (Responses takes breakpoints on ``function_call_output`` output),
+    where the model's catalog entry allows that content type. Dropped, with
+    one log line: markers on assistant content and tool definitions, on
+    content types the model can't cache, and every marker for a model
+    without explicit caching (implicit caching still applies).
+    """
+    model = payload.get("model", "")
+    dropped = 0
+    messages = []
+    for message in payload.get("messages") or []:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            messages.append(message)
+            continue
+        parts = []
+        for part in content:
+            if not isinstance(part, dict) or not part.get("cache_control"):
+                parts.append(part)
+                continue
+            content_type = _CHAT_PART_TO_RESPONSES_TYPE.get(str(part.get("type", "")))
+            if (
+                message.get("role") == "assistant"
+                or content_type is None
+                or not _breakpoint_allowed(model, content_type)
+            ):
+                part = {k: v for k, v in part.items() if k != "cache_control"}
+                dropped += 1
+            parts.append(part)
+        messages.append({**message, "content": parts})
+
+    tools = []
+    for tool in payload.get("tools") or []:
+        if isinstance(tool, dict) and tool.get("cache_control"):
+            tool = {k: v for k, v in tool.items() if k != "cache_control"}
+            dropped += 1
+        tools.append(tool)
+
+    if dropped:
+        logger.info(
+            f"{model}: dropped {dropped} prompt cache marker(s) the model "
+            "can't use as explicit breakpoints"
+        )
+    pruned = {**payload, "messages": messages}
+    if "tools" in payload:
+        pruned["tools"] = tools
+    return pruned
 
 
 def validate_native_responses_cache(body: Dict[str, Any]) -> None:
@@ -295,16 +323,24 @@ def _openai_messages_to_input(
     return input_items
 
 
-def _has_explicit_prompt_cache_breakpoint(input_items: List[Dict[str, Any]]) -> bool:
-    """Return whether converted Responses input contains a client breakpoint."""
+def _explicit_breakpoint_count(input_items: List[Dict[str, Any]]) -> int:
+    """Client breakpoints in converted Responses input (messages and tool output)."""
+    count = 0
     for item in input_items:
-        content = item.get("content")
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if isinstance(part, dict) and "prompt_cache_breakpoint" in part:
-                return True
-    return False
+        for key in ("content", "output"):
+            parts = item.get(key)
+            for part in parts if isinstance(parts, list) else []:
+                if isinstance(part, dict) and "prompt_cache_breakpoint" in part:
+                    count += 1
+    return count
+
+
+def _continues_a_conversation(input_items: List[Dict[str, Any]]) -> bool:
+    return any(
+        item.get("role") == "assistant"
+        or item.get("type") in ("function_call", "function_call_output")
+        for item in input_items
+    )
 
 
 def _openai_tools_to_responses(
@@ -411,6 +447,7 @@ def _openai_to_responses(payload: Dict[str, Any]) -> Dict[str, Any]:
     silently ignored.
     """
     validate_responses_cache_markers(payload)
+    payload = prune_responses_cache_markers(payload)
     messages = payload.get("messages") or []
     input_items = _openai_messages_to_input(messages)
     body: Dict[str, Any] = {
@@ -420,9 +457,18 @@ def _openai_to_responses(payload: Dict[str, Any]) -> Dict[str, Any]:
         # by every key on the account: don't keep tenant conversations there.
         "store": False,
     }
-    if _has_explicit_prompt_cache_breakpoint(input_items):
-        # Explicit mode disables the automatic latest-message breakpoint, so
-        # only prefixes selected by the client incur cache-write charges.
+    explicit_breakpoints = _explicit_breakpoint_count(input_items)
+    if explicit_breakpoints and (
+        not _continues_a_conversation(input_items) or explicit_breakpoints >= 4
+    ):
+        # Explicit-only mode: no automatic latest-message breakpoint, so only
+        # the prefixes the client selected incur cache-write charges. Right
+        # for a single request; in a conversation it looks up only the
+        # breakpoints in this request, and a client that moves its marker to
+        # the newest message each turn (Anthropic style) then never reads
+        # the history back. Conversations keep the implicit breakpoint and
+        # its lookback over earlier message endings, plus the client's
+        # breakpoints - unless those already fill all four write slots.
         body["prompt_cache_options"] = {"mode": "explicit"}
 
     if payload.get("service_tier") is not None:
