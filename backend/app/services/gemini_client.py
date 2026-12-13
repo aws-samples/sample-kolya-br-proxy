@@ -784,11 +784,14 @@ class GeminiClient:
         return models
 
     @classmethod
-    async def invoke(cls, payload: dict) -> dict:
+    async def invoke(cls, payload: dict, cache_scope: str | None = None) -> dict:
         """Non-streaming request to Gemini :generateContent endpoint."""
+        from app.services.cache_scope import scope_gemini_cache
+
         model = payload.get("model", "")
         model_id = model.removeprefix("models/")
         gemini_body = _openai_to_gemini_payload(payload)
+        scope_gemini_cache(gemini_body, cache_scope)
         request_id = f"chatcmpl-{uuid.uuid4().hex}"
 
         url, extra_headers = await build_gemini_url_and_headers(
@@ -812,8 +815,12 @@ class GeminiClient:
         return _gemini_response_to_openai(resp.json(), model, request_id)
 
     @classmethod
-    async def invoke_stream(cls, payload: dict) -> AsyncGenerator[str, None]:
+    async def invoke_stream(
+        cls, payload: dict, cache_scope: str | None = None
+    ) -> AsyncGenerator[str, None]:
         """Streaming request to Gemini :streamGenerateContent endpoint."""
+        from app.services.cache_scope import scope_gemini_cache
+
         model = payload.get("model", "")
         model_id = model.removeprefix("models/")
 
@@ -824,6 +831,7 @@ class GeminiClient:
         headers = {"Content-Type": "application/json", **extra_headers}
 
         gemini_body = _openai_to_gemini_payload(payload)
+        scope_gemini_cache(gemini_body, cache_scope)
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
         # pi-lens-ignore: unchecked-numeric-parse-python -- time.time() is a float
         created = int(time.time())

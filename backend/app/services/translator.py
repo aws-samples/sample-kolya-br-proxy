@@ -206,6 +206,7 @@ class RequestTranslator:
 
                     # Extract text content from msg.content
                     content_text = ""
+                    tool_cache_control = None
                     if isinstance(tool_msg.content, str):
                         content_text = tool_msg.content
                     elif isinstance(tool_msg.content, list):
@@ -215,12 +216,23 @@ class RequestTranslator:
                             for part in tool_msg.content
                             if hasattr(part, "text") and part.text
                         )
+                        # A client breakpoint on the tool output (agent loops
+                        # mark the newest one) goes on the tool_result block.
+                        tool_cache_control = next(
+                            (
+                                cache_control_for(part)
+                                for part in reversed(tool_msg.content)
+                                if cache_control_for(part)
+                            ),
+                            None,
+                        )
 
                     tool_results.append(
                         BedrockContentPart(
                             type="tool_result",
                             tool_use_id=tool_msg.tool_call_id,
                             content=content_text,
+                            cache_control=tool_cache_control,
                         )
                     )
                     expected_tool_results.discard(tool_msg.tool_call_id)

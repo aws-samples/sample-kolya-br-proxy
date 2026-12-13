@@ -58,6 +58,8 @@ class BedrockTool(BaseModel):
     input_schema: Dict[str, Any] = Field(default_factory=dict)
     strict: Optional[bool] = None
     cache_control: Optional[Dict[str, str]] = None
+    # Tool search: the tool is loaded only when a search finds it.
+    defer_loading: Optional[bool] = None
     # Anthropic-defined tool (bash_20250124, computer_*, toolsets, ...): the
     # client's definition, sent to InvokeModel unchanged.
     type: Optional[str] = None

@@ -55,8 +55,25 @@ def test_string_input_is_wrapped():
     }
 
 
-def test_client_prompt_cache_key_is_overwritten():
+def test_client_prompt_cache_key_stays_inside_the_key_partition():
     body = {"input": "hi", "prompt_cache_key": "someone-elses-partition"}
+    scope_responses_cache(body, "key-a")
+    scoped = body["prompt_cache_key"]
+    assert scoped.startswith(cache_key("key-a") + "-")
+    assert "someone-elses-partition" not in scoped
+
+    other = {"input": "hi", "prompt_cache_key": "someone-elses-partition"}
+    scope_responses_cache(other, "key-b")
+    # The same client value under another API key is another partition.
+    assert other["prompt_cache_key"] != scoped
+
+    again = {"input": "hi", "prompt_cache_key": "someone-elses-partition"}
+    scope_responses_cache(again, "key-a")
+    assert again["prompt_cache_key"] == scoped  # stable per (key, client value)
+
+
+def test_no_client_prompt_cache_key_uses_the_key_partition():
+    body = {"input": "hi"}
     scope_responses_cache(body, "key-a")
     assert body["prompt_cache_key"] == cache_key("key-a")
 

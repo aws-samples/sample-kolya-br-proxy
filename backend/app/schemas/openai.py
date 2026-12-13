@@ -92,6 +92,9 @@ class ChatCompletionRequest(BaseModel):
     # Bedrock service tier, e.g. "ultrafast" (GPT-6 Astra / GPT-6.1 Sol).
     # Forwarded to the Responses API and used to bill the served tier.
     service_tier: Optional[str] = None
+    # GPT (Responses): the client's cache partition, kept inside the API
+    # key's own partition (app.services.cache_scope).
+    prompt_cache_key: Optional[str] = None
 
     # Bedrock-specific extensions (bedrock_* prefix)
     bedrock_guardrail_config: Optional[Dict[str, Any]] = None

@@ -453,7 +453,7 @@ async def _handle_gemini_request(
 
     # Non-streaming
     try:
-        response_data = await GeminiClient.invoke(payload)
+        response_data = await GeminiClient.invoke(payload, cache_scope=str(token.id))
     except httpx.HTTPStatusError as e:
         logger.error(f"Gemini API error: {e}")
         raise HTTPException(
@@ -516,7 +516,8 @@ async def stream_gemini_completion(
 
     try:
         async for chunk in with_heartbeat(
-            GeminiClient.invoke_stream(payload), settings.STREAM_HEARTBEAT_INTERVAL
+            GeminiClient.invoke_stream(payload, cache_scope=str(token.id)),
+            settings.STREAM_HEARTBEAT_INTERVAL,
         ):
             if chunk is HEARTBEAT:
                 yield ": heartbeat\n\n"

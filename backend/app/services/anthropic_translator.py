@@ -262,6 +262,9 @@ class AnthropicRequestTranslator:
                             input_schema=tool.input_schema,
                             strict=tool.strict,
                             cache_control=tool.cache_control,
+                            defer_loading=(tool.model_extra or {}).get("defer_loading")
+                            is True
+                            or None,
                         )
                     )
                 else:

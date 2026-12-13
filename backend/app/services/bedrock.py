@@ -583,6 +583,22 @@ class BedrockClient:
     # ("This model doesn't support the temperature field").
     _NO_SAMPLING_CONVERSE_PATTERNS = ("grok",)
 
+    # Converse models with explicit prompt caching (Bedrock user guide,
+    # "Supported models, Regions, and explicit caching limits"): checkpoints
+    # in system and messages only, 5-minute TTL only (a ttl field is a
+    # ValidationException), at most 4, and at most 20K cached tokens.
+    _CONVERSE_CACHE_POINT_MODELS = (
+        "amazon.nova-micro",
+        "amazon.nova-lite",
+        "amazon.nova-pro",
+        "amazon.nova-2-lite",
+    )
+
+    @classmethod
+    def _supports_converse_cache_point(cls, model_id: str | None) -> bool:
+        bare = cls.strip_inference_profile_prefix(model_id or "")
+        return bare.startswith(cls._CONVERSE_CACHE_POINT_MODELS)
+
     @classmethod
     def _supports_strict_tools(cls, model_id: str) -> bool:
         """Return whether AWS documents strict tool use for this Claude model."""
@@ -1066,6 +1082,45 @@ class BedrockClient:
                         break
                 break  # Only process the last assistant message
 
+        # --- Step 2d: Newest user turn (conversations only) ---
+        # The previous breakpoint ends at the last assistant message, so the
+        # newest user turn (in an agent loop, the latest tool_result) was
+        # billed in full on this request and written to cache on the next.
+        # Marking it caches it now; the next request reads it back. Skipped
+        # for a single request, which a later request rarely shares.
+        if added < budget:
+            messages = body.get("messages", [])
+            has_assistant = any(
+                isinstance(m, dict) and m.get("role") == "assistant" for m in messages
+            )
+            last_user = next(
+                (
+                    m
+                    for m in reversed(messages)
+                    if isinstance(m, dict) and m.get("role") == "user"
+                ),
+                None,
+            )
+            if has_assistant and last_user is not None:
+                content = last_user.get("content")
+                if isinstance(content, str) and content:
+                    last_user["content"] = [
+                        {"type": "text", "text": content, "cache_control": marker}
+                    ]
+                    added += 1
+                    parts.append("user")
+                elif isinstance(content, list) and content:
+                    block = content[-1]
+                    if (
+                        isinstance(block, dict)
+                        and block.get("type")
+                        in ("text", "tool_result", "image", "document")
+                        and "cache_control" not in block
+                    ):
+                        block["cache_control"] = marker
+                        added += 1
+                        parts.append("user")
+
         if added > 0 or upgraded > 0:
             upg = f",upg={upgraded}" if upgraded > 0 else ""
             logger.info(
@@ -1258,6 +1313,10 @@ class BedrockClient:
                     tool_dict["strict"] = t.strict
                 if t.cache_control:
                     tool_dict["cache_control"] = t.cache_control
+                if t.defer_loading:
+                    # Loaded only when tool search finds it; it stays out of
+                    # the cached prefix until then.
+                    tool_dict["defer_loading"] = True
                 body["tools"].append(tool_dict)
         if request.tool_choice:
             body["tool_choice"] = request.tool_choice
@@ -1299,7 +1358,21 @@ class BedrockClient:
                     betas.append(beta)
             body["anthropic_beta"] = betas
 
-        client_breakpoints = len(BedrockClient._collect_cache_blocks(body))
+        client_blocks = BedrockClient._collect_cache_blocks(body)
+        client_breakpoints = len(client_blocks)
+        if (
+            client_blocks
+            and request.cache_ttl == "1h"
+            and BedrockClient._model_supports_cache_ttl(model_id)
+        ):
+            # The key asks for a 1-hour cache: a client's 5-minute markers
+            # (Claude Code's default) would expire while a long tool runs
+            # between requests and the whole prompt would be written again.
+            # Every marker gets 1h, so the longer-TTL-first rule holds.
+            for block in client_blocks:
+                cc = block.get("cache_control")
+                if isinstance(cc, dict) and cc.get("ttl") != "1h":
+                    cc["ttl"] = "1h"
         if client_breakpoints > BedrockClient.MAX_CACHE_BREAKPOINTS:
             raise ValueError(
                 f"At most {BedrockClient.MAX_CACHE_BREAKPOINTS} prompt cache "
@@ -1468,6 +1541,10 @@ class BedrockClient:
         from app.schemas.bedrock import BedrockContentPart
         import base64
 
+        # Prompt-cache checkpoints, for the Converse models that take them.
+        cache_points_allowed = BedrockClient._supports_converse_cache_point(model_id)
+        cache_points_used = 0
+
         # --- messages ---
         messages = []
         # Converse has no system role inside messages. A mid-conversation
@@ -1500,6 +1577,16 @@ class BedrockClient:
                         part_dict = part
 
                     ptype = part_dict.get("type")
+                    if (
+                        cache_points_allowed
+                        and part_dict.get("cache_control")
+                        and cache_points_used < BedrockClient.MAX_CACHE_BREAKPOINTS
+                    ):
+                        # A client breakpoint becomes a checkpoint after
+                        # this block, appended once the block is converted.
+                        pending_cache_point = True
+                    else:
+                        pending_cache_point = False
 
                     if ptype == "text":
                         converse_content.append({"text": part_dict.get("text", "")})
@@ -1544,6 +1631,10 @@ class BedrockClient:
                             tool_result["status"] = "error"
                         converse_content.append({"toolResult": tool_result})
 
+                    if pending_cache_point and converse_content:
+                        converse_content.append({"cachePoint": {"type": "default"}})
+                        cache_points_used += 1
+
             messages.append({"role": msg.role, "content": converse_content})
 
         params: dict = {
@@ -1552,17 +1643,43 @@ class BedrockClient:
         }
 
         # --- system ---
+        system_marked = False
         if request.system:
             if isinstance(request.system, str):
                 params["system"] = [{"text": request.system}]
             else:
-                params["system"] = [
-                    {"text": part.text or ""}
-                    for part in request.system
-                    if part.type == "text"
-                ]
+                params["system"] = []
+                for part in request.system:
+                    if part.type != "text":
+                        continue
+                    params["system"].append({"text": part.text or ""})
+                    if (
+                        cache_points_allowed
+                        and part.cache_control
+                        and cache_points_used < BedrockClient.MAX_CACHE_BREAKPOINTS
+                    ):
+                        params["system"].append({"cachePoint": {"type": "default"}})
+                        cache_points_used += 1
+                        system_marked = True
         if mid_conversation_system:
             params["system"] = params.get("system", []) + mid_conversation_system
+
+        # Gateway checkpoint (auto-cache on, no client markers): after the
+        # system prompt, when it is long enough to cache (~1K tokens) and
+        # short enough to stay under Nova's 20K cached-token limit.
+        auto_cache = request.auto_cache
+        if auto_cache is None:
+            auto_cache = get_settings().PROMPT_CACHE_AUTO_INJECT
+        system_chars = sum(len(b.get("text", "")) for b in params.get("system", []))
+        if (
+            cache_points_allowed
+            and auto_cache
+            and cache_points_used == 0
+            and not system_marked
+            and 4_000 <= system_chars <= 68_000
+        ):
+            params["system"].append({"cachePoint": {"type": "default"}})
+            cache_points_used += 1
 
         # --- inferenceConfig ---
         no_sampling = model_id and BedrockClient._is_no_sampling_model(model_id)

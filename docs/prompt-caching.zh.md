@@ -194,8 +194,11 @@ NORMAL: userA3 = 100 tok × 1x
 | 1 | 最后一个 tool 定义 | 工具定义在多轮对话中保持不变 |
 | 2 | System prompt（最后一个 block） | 系统提示词很少变化 |
 | 3 | 最后一条 assistant 消息（最后一个非 thinking block） | 缓存对话历史前缀 |
+| 4 | 最新一条 user 消息的最后一个块（工具循环里就是最新的 `tool_result`），仅限多轮对话 | 在携带它的那个请求里就缓存最新一轮 |
 
-如示例中 T=2 所示，三个断点分别覆盖了 tools、system 和最新的 assistant 消息 — 形成层层递进的缓存结构。
+如示例中 T=2 所示，前三个断点分别覆盖了 tools、system 和最新的 assistant 消息 — 形成层层递进的缓存结构。第 4 个打在最新一轮 user 消息上：没有它时，这一轮落在所有断点之后，当前请求按原价付一次，下一轮再按 1.25 倍写进缓存；有了它，只写一次，从下一轮起按 0.1 倍读回。单次请求（还没有 assistant 消息）不加这个断点，因为后面的请求很少复用它。开启按 key 隔离缓存时，断点 1 在隔离标记块上（见[按 key 隔离缓存](#按-key-隔离缓存)）。
+
+断点放在哪里都挡不住工具列表或 thinking / effort 档位的变化：工具排在提示词最前面，改工具会让后面整段重写；改 thinking 或 effort 至少会让对话部分失效。在把 thinking 配置渲染在 tools 和 system 之后的模型上，断点 1、2 能让这两部分在改 thinking 时继续命中。
 
 ### 缓存匹配机制
 
@@ -225,13 +228,13 @@ assistant.content: [
 
 代理从 content 末尾往回找第一个非 thinking block，在其上放置 `cache_control`。虽然断点在 text block 上，但两个 thinking block 作为前缀的一部分仍会被缓存。
 
-### inline `cache_control` 标记不会被保留
+### 客户端的 `cache_control` 标记
 
-> **重要**：客户端打在 **inline** 位置的 `cache_control` 标记——即放在单个 `messages`/`system`/`tools` 内容块里的断点（Claude Code 和 Anthropic SDK 就是这么打断点的）——会在**请求翻译阶段被丢弃**,**不会**到达 Bedrock。
->
-> 两条请求路径都会把入站 body 翻译成内部的 `BedrockRequest` 模型,而它的 `BedrockContentPart`、`BedrockTool` 以及 `system`（纯字符串）都**没有** `cache_control` 字段。随后代理注入自己的断点（见上文策略）。净效果:对 Anthropic 模型而言,**断点位置由网关决定,而非客户端**。
+客户端打在 `system`、`messages`、`tools` 块上的 inline `cache_control` 标记（Claude Code 和 Anthropic SDK 就是这样打断点的）会原样转发给 Bedrock。只有请求里一个都没有时，网关才自动注入。API key 的 `prompt_cache_ttl` 设为 `1h` 时，所有客户端标记都会升到 `"ttl": "1h"`（限支持 TTL 的模型），这样客户端的 5 分钟标记不会在两次请求之间跑长工具时过期；全部一起升，也保证了“长 TTL 断点在前”的规则。
 
-也就是说,客户端自己的断点布局（如 Claude Code 的策略）端到端不起作用。若自动注入开启,真正生效的是代理的 `tools[-1] → system[-1] → 末条 assistant` 策略;若关闭,则完全不缓存。要控制缓存,请用下面的配置项,而非 inline 标记。
+`/v1/chat/completions` 上，`tool` 消息内容里的 `cache_control` 会放到 `tool_result` 块上。
+
+支持显式缓存的 Converse 模型（Amazon Nova Micro、Lite、Pro、Nova 2 Lite）上，客户端在 system 和消息块上的标记会变成 `cachePoint` 检查点（不带 `ttl`，这些模型只支持 5 分钟）。开启自动缓存且客户端没有标记时，网关在大约 1K–17K token 的 system 之后加一个检查点（Nova 最多缓存 20K token）。其他 Converse 模型不加检查点。
 
 ### 预存断点与预算（仅 `bedrock_prompt_caching`）
 
@@ -580,12 +583,14 @@ DEBUG  Prompt cache check: auto_cache=None, server_default=True, should_inject=T
 
 如果断点是通过 **`bedrock_prompt_caching`** body 字段（唯一的透传通道——见[预存断点与预算](#预存断点与预算仅-bedrock_prompt_caching)）提供的,自动注入会在剩余预算内被抑制,假定由客户端自行管理缓存。
 
-注意这**不**适用于消息/system/tools 块里 inline 的 `cache_control` 标记（如 Claude Code 或 Anthropic SDK 设置的那些）:它们在翻译阶段被剥离、从不被检测到,因此永远不会抑制自动注入。
+消息/system/tools 块里 inline 的 `cache_control` 标记（如 Claude Code 或 Anthropic SDK 设置的那些）同样会被转发，也同样会抑制自动注入（见[客户端的 `cache_control` 标记](#客户端的-cache_control-标记)）。
 
 ### 适用范围
 
 自动注入仅对 Anthropic 模型（通过 `invoke_model` 路由）生效。使用 Converse API 的非 Anthropic 模型不受影响。
 
 ### 按 key 隔离缓存
+
+Gemini 也一样：Google 的隐式缓存按项目划分，所有 key 共用一个项目，所以 Gemini 请求（Chat、Messages 和原生 `/v1beta` 接口）会在 `systemInstruction` 开头加这个标记。使用显式 `cachedContent` 的原生请求不改。GPT 上，网关在 key 的分区内设置 `prompt_cache_key`；客户端自己的 `prompt_cache_key`（比如按对话设置，OpenAI 建议流量大时这样做）会作为子分区保留。
 
 所有 API key 共用网关的 AWS 账号，而 Bedrock 的提示词缓存按账号划分。开启 `PROMPT_CACHE_TENANT_ISOLATION` 后，每个 Claude 请求的 `system` 开头都会加一个按 key 生成的 `[cache scope …]` 文本块，不同 key 的缓存前缀永远不会互相命中。这个标记**每个请求都加**，不管请求有没有断点：如果只在出现断点时才加，system 会在轮次之间变化，缓存要重写，回传的 thinking 块也会失效。客户端打在 `tools` 上的断点会挪到这个标记块上，缓存的是 tools 加标记，不包含后面的内容。
