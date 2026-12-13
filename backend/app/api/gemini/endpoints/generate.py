@@ -29,6 +29,7 @@ from app.models.model import Model
 from app.models.token import APIToken
 from app.models.usage import UsageRecord
 from app.services.background_tasks import BackgroundTaskManager
+from app.services.cache_scope import scope_gemini_cache
 from app.services.gemini_client import (
     build_gemini_url_and_headers,
     gemini_output_tokens,
@@ -67,6 +68,24 @@ def sanitize_gemini_error(raw: bytes | str, status_code: int) -> dict:
             "message": message,
         }
     }
+
+
+def _scoped_body(raw_body: bytes, scope: str) -> bytes:
+    """The request body with the key's cache-scope marker, or as sent.
+
+    Gemini's implicit cache is per Google project, shared by every key; the
+    marker keeps one key's cached prefixes (and the cached-token counts that
+    reveal them) away from the others. A body that isn't a JSON object goes
+    through unchanged and Google reports the error.
+    """
+    try:
+        body = json.loads(raw_body)
+    except ValueError:
+        return raw_body
+    if not isinstance(body, dict):
+        return raw_body
+    scope_gemini_cache(body, scope)
+    return json.dumps(body).encode()
 
 
 router = APIRouter()
@@ -238,8 +257,8 @@ async def generate_content(
 
     await _validate_access(token, model_name, db)
 
-    # Read raw body and forward
-    raw_body = await request.body()
+    # Read raw body and forward (scoped to the key's cache partition)
+    raw_body = _scoped_body(await request.body(), str(token.id))
     url, extra_headers = await build_gemini_url_and_headers(
         model_name, "generateContent"
     )
@@ -334,7 +353,7 @@ async def stream_generate_content(
     async with session_scope() as db:
         await _validate_access(token, model_name, db)
 
-    raw_body = await request.body()
+    raw_body = _scoped_body(await request.body(), str(token.id))
     url, extra_headers = await build_gemini_url_and_headers(
         model_name,
         "streamGenerateContent",

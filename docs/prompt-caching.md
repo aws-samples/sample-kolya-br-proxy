@@ -194,8 +194,11 @@ When enabled, the proxy automatically injects `cache_control` breakpoints into t
 | 1 | Last tool definition | Tool definitions are stable across turns |
 | 2 | System prompt (last block) | System prompt rarely changes |
 | 3 | Last assistant message (last non-thinking block) | Caches conversation history prefix |
+| 4 | Newest user turn (last block; in an agent loop, the latest `tool_result`) — conversations only | Caches the newest turn on the request that carries it |
 
-As shown in T=2 of the example above, the three breakpoints cover tools, system, and the latest assistant message respectively — forming a layered caching structure.
+As shown in T=2 of the example above, the first three breakpoints cover tools, system, and the latest assistant message respectively — forming a layered caching structure. The 4th marks the newest user turn: without it, that turn sits after every breakpoint, is billed in full on its request and written to cache (1.25x) on the next; with it, it is written once and read back (0.1x) from the next request on. It is skipped for a single request (no assistant turn yet), which later requests rarely share. With per-key cache scope on, breakpoint 1 sits on the scope marker block (see [Per-key Cache Scope](#per-key-cache-scope)).
+
+No breakpoint placement survives a change to the tool list or to the thinking / effort setting: tools come first in the prompt, so any tool change rewrites everything after them, and a thinking or effort change invalidates at least the conversation part. Breakpoints 1 and 2 keep the tools and system parts cached across a thinking change on models that render the thinking setting after them.
 
 ### Cache Matching Mechanism
 
@@ -225,13 +228,13 @@ assistant.content: [
 
 The proxy searches backward from the end of content for the first non-thinking block and places `cache_control` on it. Although the breakpoint is on the text block, both thinking blocks are still cached as part of the prefix.
 
-### Inline `cache_control` Markers Are Not Preserved
+### Client `cache_control` Markers
 
-> **Important**: `cache_control` markers placed **inline** by the client — i.e. inside individual `messages`/`system`/`tools` content blocks (the way Claude Code and the Anthropic SDK set breakpoints) — are **dropped during request translation** and do **not** reach Bedrock.
->
-> Both request paths translate the incoming body into the internal `BedrockRequest` model, whose `BedrockContentPart`, `BedrockTool`, and `system` (a plain string) carry **no** `cache_control` field. The proxy then injects its own breakpoints (see strategy above). The net effect: **the gateway, not the client, controls where breakpoints go** for Anthropic models.
+Inline `cache_control` markers from the client (on `system`, `messages` and `tools` blocks, the way Claude Code and the Anthropic SDK set breakpoints) are forwarded to Bedrock. Auto-injection runs only when the request carries none. When the API key's `prompt_cache_ttl` is `1h`, every client marker is lifted to `"ttl": "1h"` (on models that take a TTL), so a client's 5-minute markers don't expire while a long tool runs between requests; lifting all of them keeps the longer-TTL-first rule.
 
-This means the client's own breakpoint placement (e.g. Claude Code's strategy) has no effect end-to-end. If auto-injection is enabled, the proxy's `tools[-1] → system[-1] → last-assistant` strategy is what actually runs; if disabled, no caching happens at all. To control caching, use the configuration options below — not inline markers.
+On `/v1/chat/completions`, a `cache_control` on a `tool` message's content goes on the `tool_result` block.
+
+On Converse models with explicit caching (Amazon Nova Micro, Lite, Pro, Nova 2 Lite), client markers on system and message blocks become `cachePoint` checkpoints (no `ttl`: these models take only the 5-minute TTL). With auto-cache on and no client markers, the gateway adds one checkpoint after a system prompt of roughly 1K–17K tokens (Nova caches at most 20K tokens). Other Converse models get no checkpoints.
 
 ### Pre-existing Breakpoints & Budget (`bedrock_prompt_caching` only)
 
@@ -580,12 +583,14 @@ This shows the exact decision chain: per-request override → server default →
 
 If breakpoints are supplied via the **`bedrock_prompt_caching`** body field (the only pass-through channel — see [Pre-existing Breakpoints & Budget](#pre-existing-breakpoints--budget-bedrock_prompt_caching-only)), auto-injection is suppressed up to the remaining budget, on the assumption that the client is managing caching itself.
 
-Note this does **not** apply to inline `cache_control` markers inside message/system/tool blocks (e.g. those set by Claude Code or the Anthropic SDK): those are stripped during translation, never detected, and therefore never suppress auto-injection.
+Inline `cache_control` markers inside message/system/tool blocks (e.g. those set by Claude Code or the Anthropic SDK) are forwarded and suppress auto-injection the same way (see [Client `cache_control` Markers](#client-cache_control-markers)).
 
 ### Scope
 
 Auto-injection only applies to Anthropic models (routed via `invoke_model`). Non-Anthropic models using the Converse API are unaffected.
 
 ### Per-key Cache Scope
+
+The same applies to Gemini: Google's implicit cache is per project, which every key shares, so Gemini requests (Chat, Messages and the native `/v1beta` endpoint) carry the marker first in `systemInstruction`. A native request that uses an explicit `cachedContent` is left unchanged. For GPT, the gateway sets `prompt_cache_key` inside the key's partition; a client's own `prompt_cache_key` (one per conversation, as OpenAI suggests for busy traffic) is kept as a sub-partition.
 
 All API keys share the gateway's AWS account, and Bedrock's prompt cache is per account. With `PROMPT_CACHE_TENANT_ISOLATION` on, every Claude request gets a key-specific `[cache scope …]` text block at the head of `system`, so cached prefixes never match across keys. The marker is added to **every** request, whether or not it carries a breakpoint: a system prompt that gained the marker only once breakpoints appeared would change between turns, rewriting the cache and invalidating replayed thinking blocks. A client breakpoint on `tools` is moved onto the marker block itself, which caches the tools plus the marker and nothing after it.

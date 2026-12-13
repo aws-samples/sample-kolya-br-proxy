@@ -473,6 +473,8 @@ def _openai_to_responses(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     if payload.get("service_tier") is not None:
         body["service_tier"] = payload["service_tier"]
+    if isinstance(payload.get("prompt_cache_key"), str):
+        body["prompt_cache_key"] = payload["prompt_cache_key"]
 
     max_output_tokens = payload.get("max_completion_tokens") or payload.get(
         "max_tokens"

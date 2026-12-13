@@ -35,9 +35,11 @@ def scope_responses_cache(body: dict, scope: str | None) -> None:
     then input, with breakpoints at the end of the latest message (and on
     GPT-5.5 and earlier also every ~2,048 tokens). The marker goes first in
     ``instructions`` and first in ``input`` so every breakpoint after the
-    tools sits behind it. ``prompt_cache_key`` is always overwritten with the
-    key's own value: OpenAI documents it as separating cache reuse on
-    GPT-5.6+, and a client must not pick another key's partition.
+    tools sits behind it. ``prompt_cache_key`` is always set within the key's
+    own partition: OpenAI documents it as separating cache reuse on GPT-5.6+,
+    so a client must not pick another key's partition. A client's own
+    ``prompt_cache_key`` (one per conversation or user, as OpenAI suggests
+    for busy traffic) is kept as a sub-partition of the key's value.
     """
     if not scope or not isolation_enabled():
         return
@@ -59,4 +61,30 @@ def scope_responses_cache(body: dict, scope: str | None) -> None:
     else:
         body["input"] = [item]
 
-    body["prompt_cache_key"] = cache_key(scope)
+    scoped = cache_key(scope)
+    client_key = body.get("prompt_cache_key")
+    if isinstance(client_key, str) and client_key:
+        digest = hashlib.sha256(client_key.encode()).hexdigest()[:16]
+        scoped = f"{scoped}-{digest}"
+    body["prompt_cache_key"] = scoped
+
+
+def scope_gemini_cache(body: dict, scope: str | None) -> None:
+    """Scope a Gemini generateContent body to one key.
+
+    Gemini's implicit cache is per Google project, which every key shares,
+    so the marker goes first in ``systemInstruction``. A request that uses an
+    explicit ``cachedContent`` is left alone: the cached content carries its
+    own system instruction and the API rejects one next to it.
+    """
+    if not scope or not isolation_enabled() or not isinstance(body, dict):
+        return
+    if body.get("cachedContent") or body.get("cached_content"):
+        return
+    marker = {"text": marker_text(scope)}
+    key = "system_instruction" if "system_instruction" in body else "systemInstruction"
+    system = body.get(key)
+    if isinstance(system, dict) and isinstance(system.get("parts"), list):
+        body[key] = {**system, "parts": [marker, *system["parts"]]}
+    else:
+        body[key] = {"parts": [marker]}

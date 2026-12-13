@@ -819,7 +819,7 @@ async def _handle_gemini_via_anthropic(
 
     # Non-streaming
     try:
-        response_data = await GeminiClient.invoke(payload)
+        response_data = await GeminiClient.invoke(payload, cache_scope=str(token.id))
     except httpx.HTTPStatusError as e:
         raise HTTPException(
             status_code=e.response.status_code,
@@ -911,7 +911,7 @@ async def _stream_gemini_as_anthropic(
         )
 
         async for chunk in with_heartbeat(
-            GeminiClient.invoke_stream(payload),
+            GeminiClient.invoke_stream(payload, cache_scope=str(token.id)),
             get_settings().STREAM_HEARTBEAT_INTERVAL,
         ):
             if chunk is HEARTBEAT:
