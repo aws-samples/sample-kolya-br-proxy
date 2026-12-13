@@ -101,7 +101,7 @@ sequenceDiagram
 
 | OpenAI 消息 | BedrockMessage | 说明 |
 |---|---|---|
-| `role: "system"` | 提取到 `BedrockRequest.system`（顶层字符串） | 仅使用最后一条 system 消息 |
+| `role: "system"` | 提取到 `BedrockRequest.system`（顶层字符串） | 所有 system / developer 消息按顺序拼接 |
 | `role: "user"`（字符串内容） | `role: "user", content: "..."` | 直接传递 |
 | `role: "user"`（数组内容） | `role: "user", content: [BedrockContentPart...]` | 多模态：文本 + 图片 |
 | `role: "assistant"`（纯文本） | `role: "assistant", content: "..."` | 直接传递 |
@@ -144,9 +144,10 @@ OpenAI tool 消息:                           Bedrock content part:
 
 | OpenAI | BedrockRequest | 行为 |
 |---|---|---|
-| `temperature` | `temperature` | 直接映射（0.0 - 1.0） |
+| `temperature` | `temperature` | 直接映射（0.0 - 1.0）；客户端不传就不发 |
 | `top_p` | `top_p` | **仅在 `temperature` 未设置时**（Bedrock 上互斥） |
-| `max_tokens` | `max_tokens` | 未设置时默认 4096 |
+| `max_completion_tokens` / `max_tokens` | `max_tokens` | 以 `max_completion_tokens` 为准；都没传时默认 4096 |
+| `response_format`（`json_schema`，`strict: true`） | `response_format_schema` → `output_config.format` | 只用于支持 structured outputs 的 Claude 模型；Converse 不生效 |
 | `stop`（字符串或数组） | `stop_sequences`（数组） | 字符串包装为数组 |
 | `tools` | `tools` | `parameters` → `input_schema` |
 | `tool_choice: "auto"` | `{"type": "auto"}` | |
@@ -719,14 +720,15 @@ sequenceDiagram
 |---|---|---|
 | `messages[role=system]` | `systemInstruction.parts[{text}]` | 所有 system 消息合并 |
 | `messages[role=user]` | `contents[role=user].parts` | 文本或多模态 parts |
-| `messages[role=assistant]` | `contents[role=model].parts` | `tool_calls` → `functionCall` parts |
+| `messages[role=assistant]` | `contents[role=model].parts` | `tool_calls` → `functionCall` parts；`extra_content.google.thought_signature` → `thoughtSignature`（缺失时 Gemini 3+ 用 Google 的占位签名） |
 | `messages[role=tool]` | `contents[role=user].parts[functionResponse]` | 连续 tool 消息合并为一个 user turn |
 | `image_url.url: "data:…"` | `inlineData.mimeType + inlineData.data` | Base64 数据 URI 解码 |
 | `image_url.url: "https://…"` | `fileData.mimeType + fileData.fileUri` | 普通 URL 作为 fileData |
-| `max_tokens` | `generationConfig.maxOutputTokens` | |
-| `temperature` | `generationConfig.temperature` | |
-| `top_p` | `generationConfig.topP` | |
+| `max_completion_tokens` / `max_tokens` | `generationConfig.maxOutputTokens` | 以 `max_completion_tokens` 为准 |
+| `temperature` | `generationConfig.temperature` | 不传就不发 |
+| `top_p` | `generationConfig.topP` | 不传就不发 |
 | `stop` | `generationConfig.stopSequences` | |
+| `response_format`（`json_object` / `json_schema`） | `generationConfig.responseMimeType`（以及 `responseJsonSchema`） | |
 | `tools[].function` | `tools[0].functionDeclarations[]` | |
 | `tool_choice: "none/auto/required"` | `toolConfig.functionCallingConfig.mode: NONE/AUTO/ANY` | |
 | `frequency_penalty`, `presence_penalty`, `n`, `bedrock_*` 等 | **静默忽略** | 无需在调用方过滤 |
@@ -736,7 +738,7 @@ sequenceDiagram
 | Gemini 字段 | OpenAI 字段 | 说明 |
 |---|---|---|
 | `candidates[i].content.parts[text]` | `choices[i].message.content` | 多个 text parts 拼接 |
-| `candidates[i].content.parts[functionCall]` | `choices[i].message.tool_calls[]` | `args` → JSON 序列化的 `arguments` |
+| `candidates[i].content.parts[functionCall]` | `choices[i].message.tool_calls[]` | `args` → JSON 序列化的 `arguments`；`thoughtSignature` → `extra_content.google.thought_signature`；同一回复里的文本保留在 `content` |
 | `candidates[i].content.parts[inlineData]` | `choices[i].message.content`（数组）| `image_url` 格式，data URI |
 | `candidates[i].content.parts[thought:true]` | **跳过** | 内部推理 token 不转发 |
 | `finishReason: STOP` | `finish_reason: stop` | 有工具调用时覆盖为 `tool_calls` |

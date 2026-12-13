@@ -835,11 +835,13 @@ sequenceDiagram
 | `messages[role=system]` | `systemInstruction.parts` |
 | `messages[role=user/assistant]` | `contents[role=user/model]` |
 | `messages[role=tool]` | `contents[role=user].parts[functionResponse]` |
-| `tool_calls` in assistant message | `parts[functionCall]` |
-| `max_tokens` | `generationConfig.maxOutputTokens` |
+| `tool_calls` in assistant message | `parts[functionCall]` (with `extra_content.google.thought_signature` sent back as `thoughtSignature`; Gemini 3+ gets Google's placeholder signature when the client has none) |
+| `max_completion_tokens` / `max_tokens` | `generationConfig.maxOutputTokens` |
 | `temperature` | `generationConfig.temperature` |
 | `top_p` | `generationConfig.topP` |
+| `top_k` (Anthropic endpoint) | `generationConfig.topK` |
 | `stop` | `generationConfig.stopSequences` |
+| `response_format` (`json_object` / `json_schema`) | `generationConfig.responseMimeType: application/json` (+ `responseJsonSchema`) |
 | `tools[].function` | `tools[].functionDeclarations[]` |
 | `tool_choice: "none/auto/required"` | `toolConfig.functionCallingConfig.mode: NONE/AUTO/ANY` |
 | `image_url` (base64 data URI) | `inlineData.mimeType + inlineData.data` |
@@ -849,7 +851,7 @@ sequenceDiagram
 | Gemini field | OpenAI field |
 |---|---|
 | `candidates[0].content.parts[text]` | `choices[0].message.content` (string) |
-| `candidates[0].content.parts[functionCall]` | `choices[0].message.tool_calls[]` |
+| `candidates[0].content.parts[functionCall]` | `choices[0].message.tool_calls[]` (its `thoughtSignature` in `extra_content.google.thought_signature`; text in the same reply stays in `content`) |
 | `candidates[0].content.parts[inlineData]` | `choices[0].message.content` (array with `image_url`) |
 | `candidates[0].finishReason: STOP` | `choices[0].finish_reason: stop` |
 | `candidates[0].finishReason: MAX_TOKENS` | `choices[0].finish_reason: length` |

@@ -1125,7 +1125,7 @@ class BedrockClient:
         messages = []
         for msg in request.messages:
             if isinstance(msg.content, str):
-                messages.append({"role": msg.role, "content": msg.content})
+                entry: dict = {"role": msg.role, "content": msg.content}
             elif isinstance(msg.content, list):
                 parts = []
                 for part in msg.content:
@@ -1134,7 +1134,12 @@ class BedrockClient:
                     else:
                         p = dict(part) if isinstance(part, dict) else part
                     parts.append(p)
-                messages.append({"role": msg.role, "content": parts})
+                entry = {"role": msg.role, "content": parts}
+            else:
+                continue
+            if msg.output_config:
+                entry["output_config"] = msg.output_config
+            messages.append(entry)
 
         body: dict = {
             "anthropic_version": request.anthropic_version,
@@ -1164,6 +1169,10 @@ class BedrockClient:
         if request.tools:
             body["tools"] = []
             for t in request.tools:
+                if t.definition is not None:
+                    # Anthropic-defined tool: forward the client's definition.
+                    body["tools"].append(dict(t.definition))
+                    continue
                 tool_dict = {
                     "name": t.name,
                     "description": t.description,
@@ -1191,6 +1200,35 @@ class BedrockClient:
         # --- prompt caching ---
         if request.prompt_caching:
             body.update(request.prompt_caching)
+
+        # --- Anthropic-only fields from the Messages endpoint ---
+        if request.output_config:
+            existing = body.get("output_config")
+            body["output_config"] = {
+                **request.output_config,
+                **(existing if isinstance(existing, dict) else {}),
+            }
+        if request.response_format_schema is not None:
+            # Same model gate as strict tools: both are structured outputs.
+            if model_id and BedrockClient._supports_strict_tools(model_id):
+                output_config = dict(body.get("output_config") or {})
+                output_config.setdefault(
+                    "format",
+                    {"type": "json_schema", "schema": request.response_format_schema},
+                )
+                body["output_config"] = output_config
+            else:
+                logger.info(
+                    "response_format json_schema not applied: no documented "
+                    f"structured-output support for {model_id}"
+                )
+        if request.anthropic_beta:
+            existing = body.get("anthropic_beta")
+            betas = list(existing) if isinstance(existing, list) else []
+            for beta in request.anthropic_beta:
+                if beta not in betas:
+                    betas.append(beta)
+            body["anthropic_beta"] = betas
 
         client_breakpoints = len(BedrockClient._collect_cache_blocks(body))
         if client_breakpoints > BedrockClient.MAX_CACHE_BREAKPOINTS:
@@ -1267,7 +1305,15 @@ class BedrockClient:
                 logger.info(
                     "No-sampling model: converting thinking.budget_tokens to type=adaptive"
                 )
-                body["thinking"] = {"type": "adaptive"}
+                # Keep display / block_binding; only the budget goes.
+                body["thinking"] = {
+                    "type": "adaptive",
+                    **{
+                        key: value
+                        for key, value in thinking_cfg.items()
+                        if key not in ("type", "budget_tokens")
+                    },
+                }
 
         # --- params this model rejected at runtime (self-learned) ---
         if model_id:
@@ -1349,7 +1395,24 @@ class BedrockClient:
 
         # --- messages ---
         messages = []
+        # Converse has no system role inside messages. A mid-conversation
+        # system message only reaches here when it carries Anthropic per-turn
+        # settings; keep its text as system text and drop the setting.
+        mid_conversation_system: list[dict] = []
         for msg in request.messages:
+            if msg.role == "system":
+                if isinstance(msg.content, str) and msg.content:
+                    mid_conversation_system.append({"text": msg.content})
+                elif isinstance(msg.content, list):
+                    mid_conversation_system.extend(
+                        {"text": part.text}
+                        for part in msg.content
+                        if isinstance(part, BedrockContentPart)
+                        and part.type == "text"
+                        and part.text
+                    )
+                continue
+
             converse_content: list[dict] = []
 
             if isinstance(msg.content, str):
@@ -1398,14 +1461,13 @@ class BedrockClient:
                         text_val = part_dict.get("content")
                         if text_val:
                             result_content.append({"text": text_val})
-                        converse_content.append(
-                            {
-                                "toolResult": {
-                                    "toolUseId": part_dict.get("tool_use_id", ""),
-                                    "content": result_content,
-                                }
-                            }
-                        )
+                        tool_result: dict = {
+                            "toolUseId": part_dict.get("tool_use_id", ""),
+                            "content": result_content,
+                        }
+                        if part_dict.get("is_error"):
+                            tool_result["status"] = "error"
+                        converse_content.append({"toolResult": tool_result})
 
             messages.append({"role": msg.role, "content": converse_content})
 
@@ -1424,6 +1486,8 @@ class BedrockClient:
                     for part in request.system
                     if part.type == "text"
                 ]
+        if mid_conversation_system:
+            params["system"] = params.get("system", []) + mid_conversation_system
 
         # --- inferenceConfig ---
         no_sampling = model_id and BedrockClient._is_no_sampling_model(model_id)
@@ -1440,6 +1504,11 @@ class BedrockClient:
         if request.tools:
             tool_specs = []
             for t in request.tools:
+                if t.definition is not None:
+                    raise ValueError(
+                        f"Tool type '{t.type}' is only supported on Anthropic "
+                        "Claude models"
+                    )
                 tool_specs.append(
                     {
                         "toolSpec": {
@@ -1492,6 +1561,13 @@ class BedrockClient:
         )
         if learned:
             param_compat.strip_converse_params(params, learned)
+
+        if request.response_format_schema is not None:
+            # Converse takes it as outputConfig.textFormat, which the pinned
+            # botocore does not know yet.
+            logger.info(
+                f"response_format json_schema not applied on Converse ({model_id})"
+            )
 
         return params
 

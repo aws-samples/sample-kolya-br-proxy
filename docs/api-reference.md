@@ -35,16 +35,19 @@ Create a chat completion. Accepts OpenAI-format requests and proxies them to AWS
 | `model` | string | *required* | Bedrock model ID (e.g. `global.anthropic.claude-sonnet-4-5-20250929-v1:0`, `us.amazon.nova-pro-v1:0`, `deepseek.r1-v1:0`) |
 | `messages` | array | *required* | Array of `ChatMessage` objects |
 | `stream` | boolean | `false` | Enable SSE streaming |
-| `temperature` | float | `1.0` | Sampling temperature (0.0 - 2.0) |
-| `top_p` | float | `1.0` | Nucleus sampling (0.0 - 1.0) |
+| `temperature` | float | null | Sampling temperature (0.0 - 2.0). Not sent when unset, so the model default applies |
+| `top_p` | float | null | Nucleus sampling (0.0 - 1.0). Not sent when unset; when both are set, Bedrock models get `temperature` only |
 | `max_tokens` | integer | null | Maximum tokens to generate |
+| `max_completion_tokens` | integer | null | Newer name for `max_tokens`; wins when both are set |
 | `stop` | string \| array | null | Stop sequence(s) |
-| `n` | integer | `1` | Number of choices |
-| `presence_penalty` | float | `0.0` | Presence penalty (-2.0 to 2.0) |
-| `frequency_penalty` | float | `0.0` | Frequency penalty (-2.0 to 2.0) |
+| `n` | integer | null | Number of choices (only 1 is supported) |
+| `presence_penalty` | float | null | Presence penalty (-2.0 to 2.0) |
+| `frequency_penalty` | float | null | Frequency penalty (-2.0 to 2.0) |
 | `user` | string | null | End-user identifier |
 | `tools` | array | null | Tool/function definitions |
 | `tool_choice` | string \| object | null | Tool selection strategy |
+| `response_format` | object | null | `json_schema` with `strict: true` becomes Claude `output_config.format` on models with structured-output support; Gemini gets `responseMimeType` (+ `responseJsonSchema`) for `json_object` and `json_schema` |
+| `reasoning_effort` | string | null | GPT models: sent as Responses `reasoning.effort` |
 
 **Bedrock extension fields** (set via body or `X-Bedrock-*` headers):
 
@@ -232,10 +235,13 @@ Create a message. Accepts Anthropic Messages API format requests and proxies the
 | `top_k` | integer | null | Top-K sampling |
 | `stop_sequences` | array | null | Stop sequences |
 | `stream` | boolean | `false` | Enable SSE streaming |
-| `tools` | array | null | Tool definitions (Anthropic format) |
+| `tools` | array | null | Tool definitions (Anthropic format). Custom tools need `name` and `input_schema`; Anthropic-defined tools (`bash_20250124`, `text_editor_*`, `memory_*`, `computer_*`, toolsets) are forwarded to Claude as sent |
 | `tool_choice` | object | null | Tool selection strategy |
 | `metadata` | object | null | Request metadata |
-| `thinking` | object | null | Extended thinking config (`{"type": "enabled"/"adaptive"/"disabled", "budget_tokens": N}`) |
+| `thinking` | object | null | Thinking config (`{"type": "enabled"/"adaptive"/"disabled", "budget_tokens": N}`). Other fields such as `display` and `block_binding` are forwarded unchanged |
+| `output_config` | object | null | Forwarded to Claude unchanged (`effort`, `format`, ...). GPT models get `effort` as `reasoning.effort` (`max` becomes `xhigh`) |
+
+Request header `anthropic-beta`: values Bedrock documents for these fields are forwarded as `anthropic_beta` (per-turn effort, `thinking-binding-controls-2026-08-01`, `thinking-display-updates-2026-08-18`, `effort-2025-11-24`, `computer-use-2025-11-24`). Other values are dropped. A `system` message inside `messages` is merged into the top-level `system`, unless it carries `output_config` (per-turn effort); then it stays where it is.
 
 **Message content blocks**:
 
@@ -336,7 +342,7 @@ The proxy supports three thinking types:
 - `"adaptive"` - Adaptive thinking (signature-only mode)
 - `"disabled"` - No extended thinking
 
-> **Note**: When sending conversation history that includes `thinking` or `redacted_thinking` content blocks, the proxy automatically strips these blocks before forwarding to Bedrock, since Bedrock doesn't support adaptive signature-only thinking blocks in conversation history.
+> **Note**: Claude models get `thinking` and `redacted_thinking` blocks in conversation history back unchanged, signatures included. When the conversation goes to a GPT or Gemini model, those blocks are dropped, since other models can't read them.
 
 #### Claude Code CLI compatibility
 
@@ -697,7 +703,7 @@ Authenticate with `Authorization: Bearer` or `x-api-key`. The model must be in t
 | `{"image": "<data URI>"}` | Image |
 | `{"type": "text", "text": "..."}` or `{"text": "..."}` | Text |
 
-Optional fields: `dimensions`, `purpose` (Nova: `GENERIC_INDEX`, `GENERIC_RETRIEVAL`, `TEXT_RETRIEVAL`, `IMAGE_RETRIEVAL`, `DOCUMENT_RETRIEVAL`, `CLASSIFICATION`, `CLUSTERING`), `encoding_format` (`"float"` only). Use the same model and `dimensions` for everything you index and query; vectors from different models or sizes are not comparable.
+Optional fields: `dimensions`, `purpose` (Nova: `GENERIC_INDEX`, `GENERIC_RETRIEVAL`, `TEXT_RETRIEVAL`, `IMAGE_RETRIEVAL`, `DOCUMENT_RETRIEVAL`, `CLASSIFICATION`, `CLUSTERING`), `encoding_format` (`"float"`, the default, or `"base64"`: little-endian float32, which the OpenAI SDKs request by default). Use the same model and `dimensions` for everything you index and query; vectors from different models or sizes are not comparable.
 
 ### Response
 

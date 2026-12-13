@@ -35,16 +35,19 @@ Authorization: Bearer kbr_<your_token>
 | `model` | string | *必填* | Bedrock 模型 ID（如 `global.anthropic.claude-sonnet-4-5-20250929-v1:0`、`us.amazon.nova-pro-v1:0`、`deepseek.r1-v1:0`） |
 | `messages` | array | *必填* | `ChatMessage` 对象数组 |
 | `stream` | boolean | `false` | 启用 SSE 流式输出 |
-| `temperature` | float | `1.0` | 采样温度（0.0 - 2.0） |
-| `top_p` | float | `1.0` | 核采样（0.0 - 1.0） |
+| `temperature` | float | null | 采样温度（0.0 - 2.0）。不传就不发，使用模型默认值 |
+| `top_p` | float | null | 核采样（0.0 - 1.0）。不传就不发；两者都传时 Bedrock 模型只收到 `temperature` |
 | `max_tokens` | integer | null | 最大生成 token 数 |
+| `max_completion_tokens` | integer | null | `max_tokens` 的新名字，两者都传时以它为准 |
 | `stop` | string \| array | null | 停止序列 |
-| `n` | integer | `1` | 生成选项数 |
-| `presence_penalty` | float | `0.0` | 存在惩罚（-2.0 到 2.0） |
-| `frequency_penalty` | float | `0.0` | 频率惩罚（-2.0 到 2.0） |
+| `n` | integer | null | 生成选项数（只支持 1） |
+| `presence_penalty` | float | null | 存在惩罚（-2.0 到 2.0） |
+| `frequency_penalty` | float | null | 频率惩罚（-2.0 到 2.0） |
 | `user` | string | null | 终端用户标识 |
 | `tools` | array | null | 工具/函数定义 |
 | `tool_choice` | string \| object | null | 工具选择策略 |
+| `response_format` | object | null | 带 `strict: true` 的 `json_schema` 在支持 structured outputs 的 Claude 模型上转成 `output_config.format`；Gemini 的 `json_object` 和 `json_schema` 转成 `responseMimeType`（以及 `responseJsonSchema`） |
+| `reasoning_effort` | string | null | GPT 模型：转成 Responses 的 `reasoning.effort` |
 
 **Bedrock 扩展字段**（可通过请求体或 `X-Bedrock-*` 请求头设置）：
 
@@ -232,10 +235,13 @@ x-api-key: kbr_<your_token>
 | `top_k` | integer | null | Top-K 采样 |
 | `stop_sequences` | array | null | 停止序列 |
 | `stream` | boolean | `false` | 启用 SSE 流式输出 |
-| `tools` | array | null | 工具定义（Anthropic 格式） |
+| `tools` | array | null | 工具定义（Anthropic 格式）。自定义工具需要 `name` 和 `input_schema`；Anthropic 内置工具（`bash_20250124`、`text_editor_*`、`memory_*`、`computer_*`、toolset）原样转发给 Claude |
 | `tool_choice` | object | null | 工具选择策略 |
 | `metadata` | object | null | 请求元数据 |
-| `thinking` | object | null | 扩展思考配置。支持 `type: "enabled"`、`"disabled"` 或 `"adaptive"`。示例：`{"type": "enabled", "budget_tokens": N}` |
+| `thinking` | object | null | 思考配置。支持 `type: "enabled"`、`"disabled"` 或 `"adaptive"`。示例：`{"type": "enabled", "budget_tokens": N}`。`display`、`block_binding` 等其他字段原样转发 |
+| `output_config` | object | null | 原样转发给 Claude（`effort`、`format` 等）。GPT 模型把 `effort` 转成 `reasoning.effort`（`max` 转成 `xhigh`） |
+
+请求头 `anthropic-beta`：Bedrock 为上述字段文档化的 beta 值会作为 `anthropic_beta` 转发（按轮 effort、`thinking-binding-controls-2026-08-01`、`thinking-display-updates-2026-08-18`、`effort-2025-11-24`、`computer-use-2025-11-24`），其他值丢弃。`messages` 里的 `system` 消息会并入顶层 `system`；带 `output_config`（按轮 effort）的除外，它留在原位置。
 
 **消息内容块类型**：
 
@@ -333,7 +339,7 @@ curl -X POST http://localhost:8000/v1/messages \
 
 **Thinking Block 处理**：
 
-当使用 `thinking.type: "adaptive"` 时，对话历史中可能包含 `thinking` 或 `redacted_thinking` 类型的内容块（signature-only thinking blocks）。代理会自动剥离这些块后再发送到 Bedrock，因为 Bedrock 的 Converse API 不支持 adaptive 模式的 thinking blocks。这确保了与 Claude Code 等客户端的兼容性。
+对话历史里的 `thinking` 和 `redacted_thinking` 块（包括签名）会原样发回 Claude 模型。对话发给 GPT 或 Gemini 模型时，这些块会被去掉，因为其他模型读不了。
 
 #### 错误响应（Anthropic 格式）
 
@@ -585,7 +591,7 @@ OpenAI 兼容的向量接口，支持**文本和图片**。两个模型都是多
 | `{"image": "<data URI>"}` | 图片 |
 | `{"type": "text", "text": "..."}` 或 `{"text": "..."}` | 文本 |
 
-可选字段：`dimensions`；`purpose`（Nova 可选 `GENERIC_INDEX`、`GENERIC_RETRIEVAL`、`TEXT_RETRIEVAL`、`IMAGE_RETRIEVAL`、`DOCUMENT_RETRIEVAL`、`CLASSIFICATION`、`CLUSTERING`）；`encoding_format`（只支持 `"float"`）。建库和查询必须使用同一个模型和同一个 `dimensions`，不同模型或不同维度的向量不能互相比较。
+可选字段：`dimensions`；`purpose`（Nova 可选 `GENERIC_INDEX`、`GENERIC_RETRIEVAL`、`TEXT_RETRIEVAL`、`IMAGE_RETRIEVAL`、`DOCUMENT_RETRIEVAL`、`CLASSIFICATION`、`CLUSTERING`）；`encoding_format`（默认 `"float"`，也支持 `"base64"`：小端 float32，OpenAI SDK 默认请求这种格式）。建库和查询必须使用同一个模型和同一个 `dimensions`，不同模型或不同维度的向量不能互相比较。
 
 ### 响应
 

@@ -399,13 +399,13 @@ def _openai_to_responses(payload: Dict[str, Any]) -> Dict[str, Any]:
     Mappings:
       model               → model
       messages            → input  (system → developer role)
-      max_tokens          → max_output_tokens
+      max_completion_tokens / max_tokens → max_output_tokens
       temperature         → temperature
       top_p               → top_p
       tools               → tools  (flattened function spec)
       tool_choice         → tool_choice
-      reasoning.effort    ← bedrock_additional_model_request_fields.reasoning.effort
-                            (no new schema field; reuse the existing passthrough)
+      reasoning_effort    → reasoning.effort (or, as before,
+                            bedrock_additional_model_request_fields.reasoning.effort)
 
     OpenAI-only fields (frequency_penalty, n, presence_penalty, etc.) are
     silently ignored.
@@ -428,8 +428,11 @@ def _openai_to_responses(payload: Dict[str, Any]) -> Dict[str, Any]:
     if payload.get("service_tier") is not None:
         body["service_tier"] = payload["service_tier"]
 
-    if payload.get("max_tokens") is not None:
-        body["max_output_tokens"] = payload["max_tokens"]
+    max_output_tokens = payload.get("max_completion_tokens") or payload.get(
+        "max_tokens"
+    )
+    if max_output_tokens is not None:
+        body["max_output_tokens"] = max_output_tokens
     is_reasoning = _is_reasoning_model(body["model"])
     if not is_reasoning and payload.get("temperature") is not None:
         body["temperature"] = payload["temperature"]

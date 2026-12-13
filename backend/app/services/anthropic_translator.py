@@ -11,6 +11,8 @@ from typing import Any
 
 from app.services.request_errors import reject_malformed
 from app.schemas.anthropic import (
+    AnthropicImageContent,
+    AnthropicImageSource,
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
     AnthropicResponseRedactedThinkingContent,
@@ -30,6 +32,83 @@ from app.schemas.bedrock import (
 
 logger = logging.getLogger(__name__)
 
+# anthropic-beta values forwarded to InvokeModel as ``anthropic_beta``: the
+# betas AWS documents for the fields this proxy forwards (per-turn effort,
+# thinking.block_binding, thinking.display "updates", the legacy effort
+# wrapper and computer_20251124). Anything else a client sends
+# (claude-code-*, oauth-*, ...) is still dropped, so an unsupported beta can't
+# turn a request that works today into a 400.
+FORWARDED_ANTHROPIC_BETAS = frozenset(
+    {
+        "effort-2025-11-24",
+        "mid-conversation-output-config-2026-07-01",
+        "mid-conversation-effort-2026-08-01",
+        "per-turn-control-2026-07-01",
+        "per-message-effort-2026-07-01",
+        "thinking-binding-controls-2026-08-01",
+        "thinking-display-updates-2026-08-18",
+        "computer-use-2025-11-24",
+    }
+)
+
+
+def forwarded_anthropic_betas(header_values: list[str]) -> list[str]:
+    """Return the allowlisted betas from ``anthropic-beta`` header values."""
+    betas: list[str] = []
+    for value in header_values:
+        for beta in value.split(","):
+            beta = beta.strip()
+            if beta in FORWARDED_ANTHROPIC_BETAS and beta not in betas:
+                betas.append(beta)
+    return betas
+
+
+async def inline_remote_images(request: AnthropicMessagesRequest) -> None:
+    """Replace URL image sources with fetched base64 data, in place.
+
+    Claude on Bedrock accepts base64 image sources only. Covers images in
+    message content and inside ``tool_result`` content. The fetch goes
+    through the same public-URL guard and size cap as the chat endpoint.
+    """
+    from app.services.translator import RequestTranslator
+
+    async def inline(source: dict) -> dict:
+        fetched = await RequestTranslator._fetch_and_encode_image(source["url"])
+        return fetched.source
+
+    def is_url_source(source: Any) -> bool:
+        return (
+            isinstance(source, dict)
+            and source.get("type") == "url"
+            and isinstance(source.get("url"), str)
+        )
+
+    for message in request.messages:
+        if not isinstance(message.content, list):
+            continue
+        for block in message.content:
+            if isinstance(block, AnthropicImageContent):
+                if block.source.type == "url" and block.source.url:
+                    fetched = await inline({"url": block.source.url})
+                    block.source = AnthropicImageSource(**fetched)
+                continue
+            if isinstance(block, dict):
+                block_type, nested = block.get("type"), block.get("content")
+                if block_type == "image" and is_url_source(block.get("source")):
+                    block["source"] = await inline(block["source"])
+            else:
+                block_type = getattr(block, "type", None)
+                nested = getattr(block, "content", None)
+            if block_type != "tool_result" or not isinstance(nested, list):
+                continue
+            for item in nested:
+                if (
+                    isinstance(item, dict)
+                    and item.get("type") == "image"
+                    and is_url_source(item.get("source"))
+                ):
+                    item["source"] = await inline(item["source"])
+
 
 class AnthropicRequestTranslator:
     """Translates Anthropic Messages API requests to Bedrock format."""
@@ -47,7 +126,13 @@ class AnthropicRequestTranslator:
         messages = []
         for msg in request.messages:
             if isinstance(msg.content, str):
-                messages.append(BedrockMessage(role=msg.role, content=msg.content))
+                messages.append(
+                    BedrockMessage(
+                        role=msg.role,
+                        content=msg.content,
+                        output_config=msg.output_config,
+                    )
+                )
             elif isinstance(msg.content, list):
                 parts = []
                 for block in msg.content:
@@ -67,17 +152,20 @@ class AnthropicRequestTranslator:
                             )
                         )
                     elif block_type == "image":
-                        source = part_dict.get("source", {})
+                        source = part_dict.get("source") or {}
+                        if source.get("type", "base64") == "base64":
+                            source = {
+                                "type": "base64",
+                                "media_type": source.get("media_type", "image/jpeg"),
+                                "data": source.get("data", ""),
+                            }
+                        # Other source types pass through unchanged; the
+                        # endpoint inlines URL images first (Bedrock only
+                        # takes base64).
                         parts.append(
                             BedrockContentPart(
                                 type="image",
-                                source={
-                                    "type": source.get("type", "base64"),
-                                    "media_type": source.get(
-                                        "media_type", "image/jpeg"
-                                    ),
-                                    "data": source.get("data", ""),
-                                },
+                                source=source,
                                 cache_control=part_dict.get("cache_control"),
                             )
                         )
@@ -100,6 +188,7 @@ class AnthropicRequestTranslator:
                                 content=content_val
                                 if isinstance(content_val, (str, list))
                                 else str(content_val),
+                                is_error=part_dict.get("is_error"),
                                 cache_control=part_dict.get("cache_control"),
                             )
                         )
@@ -119,10 +208,15 @@ class AnthropicRequestTranslator:
                             )
                         )
                     else:
-                        # Unknown type - pass through as dict
+                        # Unknown type (document, search_result, ...): pass
+                        # through with all its fields.
                         parts.append(part_dict)
 
-                messages.append(BedrockMessage(role=msg.role, content=parts))
+                messages.append(
+                    BedrockMessage(
+                        role=msg.role, content=parts, output_config=msg.output_config
+                    )
+                )
 
         # Preserve structured system blocks so explicit cache markers survive.
         system_content = None
@@ -158,16 +252,27 @@ class AnthropicRequestTranslator:
         # Convert tools
         bedrock_tools = None
         if request.tools:
-            bedrock_tools = [
-                BedrockTool(
-                    name=tool.name,
-                    description=tool.description or "",
-                    input_schema=tool.input_schema,
-                    strict=tool.strict,
-                    cache_control=tool.cache_control,
-                )
-                for tool in request.tools
-            ]
+            bedrock_tools = []
+            for tool in request.tools:
+                if tool.is_custom:
+                    bedrock_tools.append(
+                        BedrockTool(
+                            name=tool.name,
+                            description=tool.description or "",
+                            input_schema=tool.input_schema,
+                            strict=tool.strict,
+                            cache_control=tool.cache_control,
+                        )
+                    )
+                else:
+                    bedrock_tools.append(
+                        BedrockTool(
+                            name=tool.name or "",
+                            type=tool.type,
+                            definition=tool.model_dump(exclude_none=True),
+                            cache_control=tool.cache_control,
+                        )
+                    )
 
         bedrock_request = BedrockRequest(
             max_tokens=request.max_tokens,
@@ -181,6 +286,7 @@ class AnthropicRequestTranslator:
             additional_model_request_fields=additional_fields
             if additional_fields
             else None,
+            output_config=request.output_config,
         )
 
         logger.info(

@@ -5,6 +5,8 @@ Images arrive inline in the request (data URIs), exactly like images sent to
 chat models; the gateway never fetches URLs or stores media.
 """
 
+import base64
+import struct
 import uuid
 
 from botocore.exceptions import ClientError
@@ -31,6 +33,11 @@ embedding_service = EmbeddingService()
 def _decoded_size(value: str) -> int:
     """Decoded byte length of a base64 string, without decoding it again."""
     return len(value.rstrip("=")) * 3 // 4
+
+
+def _base64_embedding(values: list[float]) -> str:
+    """Pack as little-endian float32 bytes, the layout OpenAI SDKs decode."""
+    return base64.b64encode(struct.pack(f"<{len(values)}f", *values)).decode("ascii")
 
 
 def validate_image_sizes(inputs: list[CanonicalEmbeddingInput]) -> None:
@@ -118,6 +125,7 @@ async def create_embedding(
         request=canonical,
         result=result,
     )
+    as_base64 = request_data.encoding_format == "base64"
     return {
         "object": "list",
         "model": model,
@@ -125,7 +133,9 @@ async def create_embedding(
             {
                 "object": "embedding",
                 "index": vector.index,
-                "embedding": vector.embedding,
+                "embedding": _base64_embedding(vector.embedding)
+                if as_base64
+                else vector.embedding,
             }
             for vector in result.vectors
         ],

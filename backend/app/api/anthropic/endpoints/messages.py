@@ -230,13 +230,24 @@ async def create_message(
 
         bedrock_client = BedrockClient.get_instance()
 
-        from app.services.anthropic_translator import AnthropicRequestTranslator
+        from app.services.anthropic_translator import (
+            AnthropicRequestTranslator,
+            forwarded_anthropic_betas,
+            inline_remote_images,
+        )
+
+        # Claude on Bedrock takes base64 image sources only.
+        await inline_remote_images(request_data)
 
         # Build a BedrockRequest for the invoke pipeline
         bedrock_request = AnthropicRequestTranslator.to_bedrock(request_data)
         bedrock_request.auto_cache = auto_cache
         bedrock_request.cache_ttl = cache_ttl
         bedrock_request.cache_scope = str(token.id)
+        bedrock_request.anthropic_beta = (
+            forwarded_anthropic_betas(http_request.headers.getlist("anthropic-beta"))
+            or None
+        )
 
         # Handle streaming
         if request_data.stream:
@@ -792,39 +803,10 @@ async def _handle_gemini_via_anthropic(
             detail="Gemini API is not configured on this server",
         )
 
-    # Convert Anthropic messages to OpenAI-style messages for the Gemini
-    # client which already has OpenAI→Gemini translation.
-    openai_messages = []
-    if request_data.system:
-        system_text = (
-            request_data.system
-            if isinstance(request_data.system, str)
-            else " ".join(b.text for b in request_data.system if hasattr(b, "text"))
-        )
-        if system_text:
-            openai_messages.append({"role": "system", "content": system_text})
-
-    for msg in request_data.messages:
-        content = msg.content
-        if isinstance(content, list):
-            # Extract text from content blocks
-            texts = []
-            for block in content:
-                if hasattr(block, "text"):
-                    texts.append(block.text)
-                elif isinstance(block, dict) and block.get("type") == "text":
-                    texts.append(block.get("text", ""))
-            content = "\n".join(texts) if texts else ""
-        openai_messages.append({"role": msg.role, "content": content})
-
-    payload = {
-        "model": request_data.model,
-        "messages": openai_messages,
-    }
-    if request_data.temperature is not None:
-        payload["temperature"] = request_data.temperature
-    if request_data.max_tokens:
-        payload["max_tokens"] = request_data.max_tokens
+    # Same Anthropic → Chat-shaped conversion the Responses path uses, in its
+    # Gemini mode; GeminiClient then builds generateContent (tools, images,
+    # tool results, documents and sampling settings included).
+    payload = _anthropic_to_openai_payload(request_data, for_gemini=True)
 
     if request_data.stream:
         return StreamingResponse(
@@ -854,10 +836,10 @@ async def _handle_gemini_via_anthropic(
     # Convert OpenAI-format response to Anthropic format
     choices = response_data.get("choices", [])
     usage = response_data.get("usage", {})
-    content_text = ""
-    if choices:
-        msg = choices[0].get("message", {})
-        content_text = msg.get("content", "") or ""
+    choice = choices[0] if choices else {}
+    content, stop_reason = _openai_response_to_anthropic_content(
+        choice.get("message") or {}, choice.get("finish_reason")
+    )
 
     cached_tokens = extract_cached_tokens(response_data)
     prompt_tokens = usage.get("prompt_tokens", 0)
@@ -889,12 +871,13 @@ async def _handle_gemini_via_anthropic(
         "id": request_id,
         "type": "message",
         "role": "assistant",
-        "content": [{"type": "text", "text": content_text}],
+        "content": content,
         "model": request_data.model,
-        "stop_reason": "end_turn",
+        "stop_reason": stop_reason,
         "usage": {
             "input_tokens": non_cached_prompt,
             "output_tokens": completion_tokens,
+            "cache_read_input_tokens": cached_tokens,
         },
     }
 
@@ -909,8 +892,9 @@ async def _stream_gemini_as_anthropic(
     """
     Stream Gemini response converted to Anthropic SSE format.
 
-    The Gemini client yields OpenAI-format SSE chunks; we convert each to
-    Anthropic streaming events.
+    The Gemini client yields OpenAI-format SSE chunks. Text streams as it
+    arrives; tool calls are buffered and emitted as complete tool_use blocks
+    after the text, so block lifecycles never overlap.
     """
     import json as _json
     from app.services.gemini_client import (
@@ -921,7 +905,10 @@ async def _stream_gemini_as_anthropic(
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_cached_tokens = 0
-    block_started = False
+    next_block_index = 0
+    text_block_index: int | None = None
+    tool_calls: dict[int, dict[str, str]] = {}
+    stop_reason = "end_turn"
 
     try:
         # Send message_start event
@@ -959,40 +946,73 @@ async def _stream_gemini_as_anthropic(
                     if cached is not None:
                         total_cached_tokens = cached
 
-                # Extract text delta
                 choices = data.get("choices", [])
                 if not choices:
                     continue
-                delta = choices[0].get("delta", {})
-                text = delta.get("content")
-                if not isinstance(text, str) or not text:
-                    continue
-
-                # Send content_block_start on first text
-                if not block_started:
-                    yield (
-                        "event: content_block_start\n"
-                        f"data: {_json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
-                    )
-                    block_started = True
-
-                # Send content_block_delta
-                yield (
-                    "event: content_block_delta\n"
-                    f"data: {_json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': text}})}\n\n"
+                choice = choices[0]
+                stop_reason = _FINISH_REASON_TO_STOP_REASON.get(
+                    choice.get("finish_reason"), stop_reason
                 )
+                delta = choice.get("delta") or {}
 
-        # Close content block
-        if block_started:
+                text = delta.get("content")
+                if isinstance(text, str) and text:
+                    if text_block_index is None:
+                        text_block_index = next_block_index
+                        next_block_index += 1
+                        yield (
+                            "event: content_block_start\n"
+                            f"data: {_json.dumps({'type': 'content_block_start', 'index': text_block_index, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+                        )
+                    yield (
+                        "event: content_block_delta\n"
+                        f"data: {_json.dumps({'type': 'content_block_delta', 'index': text_block_index, 'delta': {'type': 'text_delta', 'text': text}})}\n\n"
+                    )
+
+                for tool_call in delta.get("tool_calls") or []:
+                    function = tool_call.get("function") or {}
+                    buffered = tool_calls.setdefault(
+                        int(tool_call.get("index", 0)),
+                        {"id": "", "name": "", "arguments": ""},
+                    )
+                    if tool_call.get("id"):
+                        buffered["id"] = tool_call["id"]
+                    if function.get("name"):
+                        buffered["name"] = function["name"]
+                    if isinstance(function.get("arguments"), str):
+                        buffered["arguments"] += function["arguments"]
+
+        if tool_calls:
+            stop_reason = "tool_use"
+
+        if text_block_index is not None:
             yield (
                 "event: content_block_stop\n"
-                f"data: {_json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n"
+                f"data: {_json.dumps({'type': 'content_block_stop', 'index': text_block_index})}\n\n"
+            )
+
+        for call_index in sorted(tool_calls):
+            tool_call = tool_calls[call_index]
+            block_index = next_block_index
+            next_block_index += 1
+            yield (
+                "event: content_block_start\n"
+                f"data: {_json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'tool_use', 'id': tool_call['id'], 'name': tool_call['name'], 'input': {}}})}\n\n"
+            )
+            if tool_call["arguments"]:
+                yield (
+                    "event: content_block_delta\n"
+                    f"data: {_json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'input_json_delta', 'partial_json': tool_call['arguments']}})}\n\n"
+                )
+            yield (
+                "event: content_block_stop\n"
+                f"data: {_json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n"
             )
 
         # Send message_delta with usage
         yield (
             "event: message_delta\n"
-            f"data: {_json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': total_completion_tokens}})}\n\n"
+            f"data: {_json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason}, 'usage': {'output_tokens': total_completion_tokens}})}\n\n"
         )
 
         # Send message_stop
@@ -1045,8 +1065,54 @@ def _block_dict(block) -> dict:
     return block if isinstance(block, dict) else {}
 
 
-def _anthropic_input_content(blocks: list, separator: str) -> str | list[dict]:
-    """Convert Anthropic text/image blocks to OpenAI input content."""
+# Claude reasoning blocks; other models can't read them, so they are dropped
+# from history sent to GPT or Gemini.
+_THINKING_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+# OpenAI finish_reason → Anthropic stop_reason on the translated routes.
+_FINISH_REASON_TO_STOP_REASON = {
+    "length": "max_tokens",
+    "content_filter": "refusal",
+    "tool_calls": "tool_use",
+}
+
+# Anthropic effort → Responses reasoning.effort; "max" has no GPT level.
+_EFFORT_TO_REASONING_EFFORT = {"max": "xhigh"}
+
+
+def _document_part_for_gemini(raw: dict) -> dict:
+    """Anthropic document block → a Chat-shaped part GeminiClient converts."""
+    source = raw.get("source") or {}
+    if source.get("type") == "base64" and source.get("data"):
+        media_type = source.get("media_type", "application/pdf")
+        # GeminiClient turns any data: URL into inlineData with its MIME type.
+        return {
+            "type": "image_url",
+            "image_url": {"url": f"data:{media_type};base64,{source['data']}"},
+        }
+    if source.get("type") == "text":
+        return {"type": "text", "text": source.get("data", "")}
+    raise ResponsesRequestValidationError(
+        "Gemini models accept Anthropic documents with base64 or text sources only"
+    )
+
+
+def _requested_effort(request_data: "AnthropicMessagesRequest") -> str | None:
+    """Effort for the next reply: the last per-turn marker, else the top level."""
+    effort = (request_data.output_config or {}).get("effort")
+    for message in request_data.messages:
+        marker = message.output_config or {}
+        if message.role == "system" and isinstance(marker.get("effort"), str):
+            effort = marker["effort"]
+    if not isinstance(effort, str):
+        return None
+    return _EFFORT_TO_REASONING_EFFORT.get(effort, effort)
+
+
+def _anthropic_input_content(
+    blocks: list, separator: str, for_gemini: bool = False
+) -> str | list[dict]:
+    """Convert Anthropic text/image blocks (and documents for Gemini) to OpenAI input content."""
     raw_blocks = [_block_dict(block) for block in blocks]
     structured = any(
         block.get("type") != "text" or block.get("cache_control")
@@ -1086,33 +1152,43 @@ def _anthropic_input_content(blocks: list, separator: str) -> str | list[dict]:
             if raw.get("cache_control"):
                 part["cache_control"] = raw["cache_control"]
             converted.append(part)
+        elif block_type == "document" and for_gemini:
+            converted.append(_document_part_for_gemini(raw))
         else:
-            raise ValueError(
-                f"Anthropic {block_type or 'unknown'} block is not valid "
-                "as Responses input content"
+            raise ResponsesRequestValidationError(
+                f"Anthropic {block_type or 'unknown'} blocks are not supported "
+                "for this model"
             )
     return converted
 
 
-def _tool_result_content(raw: dict) -> str | list[dict]:
+def _tool_result_content(raw: dict, for_gemini: bool = False) -> str | list[dict]:
     content = raw.get("content")
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return _anthropic_input_content(content, separator="\n")
+        return _anthropic_input_content(content, separator="\n", for_gemini=for_gemini)
     return ""
 
 
 def _anthropic_to_openai_messages(
     request_data: "AnthropicMessagesRequest",
+    for_gemini: bool = False,
 ) -> list[dict]:
-    """Convert Anthropic messages without dropping images or tool turns."""
+    """Convert Anthropic messages without dropping images or tool turns.
+
+    Claude thinking blocks are dropped (other models can't read them).
+    ``for_gemini`` skips the Responses-only rules on explicit cache
+    breakpoints, which Gemini ignores, and converts document blocks.
+    """
     openai_messages: list[dict] = []
     if request_data.system:
         system_content = (
             request_data.system
             if isinstance(request_data.system, str)
-            else _anthropic_input_content(request_data.system, separator=" ")
+            else _anthropic_input_content(
+                request_data.system, separator=" ", for_gemini=for_gemini
+            )
         )
         if system_content:
             openai_messages.append({"role": "system", "content": system_content})
@@ -1123,8 +1199,29 @@ def _anthropic_to_openai_messages(
             continue
 
         raw_blocks = [_block_dict(block) for block in message.content]
+        if message.role == "system":
+            # A mid-conversation system message kept for its per-turn
+            # output_config (see _requested_effort); keep any text it has.
+            text_blocks = [block for block in raw_blocks if block.get("type") == "text"]
+            if text_blocks:
+                openai_messages.append(
+                    {
+                        "role": "system",
+                        "content": _anthropic_input_content(
+                            text_blocks, separator="\n", for_gemini=for_gemini
+                        ),
+                    }
+                )
+            continue
         if message.role == "assistant":
-            if any(block.get("cache_control") for block in raw_blocks):
+            raw_blocks = [
+                block
+                for block in raw_blocks
+                if block.get("type") not in _THINKING_BLOCK_TYPES
+            ]
+            if not for_gemini and any(
+                block.get("cache_control") for block in raw_blocks
+            ):
                 raise ResponsesRequestValidationError(
                     "Explicit prompt cache breakpoints are not supported "
                     "on assistant content for Responses API models"
@@ -1136,8 +1233,9 @@ def _anthropic_to_openai_messages(
                 if block.get("type") not in {"text", "tool_use"}
             ]
             if unsupported:
-                raise ValueError(
-                    f"Anthropic {unsupported[0]} assistant blocks are not supported"
+                raise ResponsesRequestValidationError(
+                    f"Anthropic {unsupported[0]} assistant blocks are not "
+                    "supported for this model"
                 )
             assistant: dict = {
                 "role": "assistant",
@@ -1169,7 +1267,7 @@ def _anthropic_to_openai_messages(
                     {
                         "role": "user",
                         "content": _anthropic_input_content(
-                            list(pending_input), separator="\n"
+                            list(pending_input), separator="\n", for_gemini=for_gemini
                         ),
                     }
                 )
@@ -1177,11 +1275,13 @@ def _anthropic_to_openai_messages(
 
         for block in raw_blocks:
             block_type = block.get("type")
-            if block_type in {"text", "image"}:
+            if block_type in {"text", "image"} or (
+                for_gemini and block_type == "document"
+            ):
                 pending_input.append(block)
             elif block_type == "tool_result":
                 flush_input()
-                if block.get("cache_control"):
+                if block.get("cache_control") and not for_gemini:
                     raise ResponsesRequestValidationError(
                         "Explicit prompt cache breakpoints are not supported "
                         "on Anthropic tool_result blocks for Responses models"
@@ -1190,12 +1290,15 @@ def _anthropic_to_openai_messages(
                     {
                         "role": "tool",
                         "tool_call_id": block.get("tool_use_id", ""),
-                        "content": _tool_result_content(block),
+                        "content": _tool_result_content(block, for_gemini=for_gemini),
                     }
                 )
+            elif block_type in _THINKING_BLOCK_TYPES:
+                continue
             else:
-                raise ValueError(
-                    f"Anthropic {block_type or 'unknown'} user blocks are not supported"
+                raise ResponsesRequestValidationError(
+                    f"Anthropic {block_type or 'unknown'} user blocks are not "
+                    "supported for this model"
                 )
         flush_input()
 
@@ -1204,22 +1307,37 @@ def _anthropic_to_openai_messages(
 
 def _anthropic_to_openai_payload(
     request_data: "AnthropicMessagesRequest",
+    for_gemini: bool = False,
 ) -> dict:
-    """Build the Chat-shaped payload consumed by the Responses translator."""
+    """Build the Chat-shaped payload for the Responses or Gemini translator."""
     payload: dict = {
         "model": request_data.model,
-        "messages": _anthropic_to_openai_messages(request_data),
+        "messages": _anthropic_to_openai_messages(request_data, for_gemini=for_gemini),
         "max_tokens": request_data.max_tokens,
     }
     if request_data.temperature is not None:
         payload["temperature"] = request_data.temperature
     if request_data.top_p is not None:
         payload["top_p"] = request_data.top_p
+    # Read by the Gemini translator; Responses has no equivalent.
+    if request_data.top_k is not None:
+        payload["top_k"] = request_data.top_k
+    if request_data.stop_sequences:
+        payload["stop"] = list(request_data.stop_sequences)
+    if not for_gemini:
+        effort = _requested_effort(request_data)
+        if effort:
+            payload["reasoning_effort"] = effort
 
     if request_data.tools:
         tools = []
         for tool in request_data.tools:
-            if tool.cache_control:
+            if not tool.is_custom:
+                raise ResponsesRequestValidationError(
+                    f"Anthropic tool type '{tool.type}' is only supported on "
+                    "Claude models"
+                )
+            if tool.cache_control and not for_gemini:
                 raise ResponsesRequestValidationError(
                     "Explicit prompt cache breakpoints are not supported directly "
                     "on tool definitions; place the breakpoint on a following "
@@ -1238,8 +1356,8 @@ def _anthropic_to_openai_payload(
     choice = request_data.tool_choice
     if isinstance(choice, dict):
         choice_type = choice.get("type")
-        if choice_type == "auto":
-            payload["tool_choice"] = "auto"
+        if choice_type in ("auto", "none"):
+            payload["tool_choice"] = choice_type
         elif choice_type == "any":
             payload["tool_choice"] = "required"
         elif choice_type == "tool" and choice.get("name"):
@@ -1250,12 +1368,35 @@ def _anthropic_to_openai_payload(
     return payload
 
 
-def _openai_response_to_anthropic_content(message: dict) -> tuple[list[dict], str]:
+def _openai_response_to_anthropic_content(
+    message: dict, finish_reason: str | None = None
+) -> tuple[list[dict], str]:
     """Convert one Chat-shaped assistant message back to Anthropic blocks."""
     content: list[dict] = []
     text = message.get("content")
     if isinstance(text, str) and text:
         content.append({"type": "text", "text": text})
+    elif isinstance(text, list):
+        # Image-output models (Gemini) return text and data: URL image parts.
+        for part in text:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text" and part.get("text"):
+                content.append({"type": "text", "text": part["text"]})
+            elif part.get("type") == "image_url":
+                url = (part.get("image_url") or {}).get("url", "")
+                header, _, data = url.partition(",")
+                if url.startswith("data:") and ";base64" in header and data:
+                    content.append(
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": header[5:].split(";")[0],
+                                "data": data,
+                            },
+                        }
+                    )
 
     for tool_call in message.get("tool_calls") or []:
         function = tool_call.get("function") or {}
@@ -1277,7 +1418,10 @@ def _openai_response_to_anthropic_content(message: dict) -> tuple[list[dict], st
 
     if not content:
         content.append({"type": "text", "text": ""})
-    stop_reason = "tool_use" if message.get("tool_calls") else "end_turn"
+    if message.get("tool_calls"):
+        stop_reason = "tool_use"
+    else:
+        stop_reason = _FINISH_REASON_TO_STOP_REASON.get(finish_reason, "end_turn")
     return content, stop_reason
 
 
@@ -1337,7 +1481,9 @@ async def _handle_mantle_via_anthropic(
     choices = response_data.get("choices", [])
     usage = response_data.get("usage", {})
     response_message = choices[0].get("message", {}) if choices else {}
-    content, stop_reason = _openai_response_to_anthropic_content(response_message)
+    content, stop_reason = _openai_response_to_anthropic_content(
+        response_message, choices[0].get("finish_reason") if choices else None
+    )
 
     cached_tokens = extract_cached_tokens(response_data)
     cache_write_tokens = extract_cache_write_tokens(response_data)
