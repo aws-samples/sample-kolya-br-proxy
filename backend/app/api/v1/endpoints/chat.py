@@ -333,7 +333,8 @@ async def create_chat_completion(
                 user_id=token.user_id,
                 model=request_data.model,
                 request_id=request_id,
-                prompt_tokens=openai_response.usage.prompt_tokens,
+                # Uncached input: cache reads and writes are billed apart.
+                prompt_tokens=bedrock_response.usage.input_tokens or 0,
                 completion_tokens=openai_response.usage.completion_tokens,
                 cache_creation_input_tokens=cache_creation_tokens,
                 cache_read_input_tokens=cache_read_tokens,
@@ -363,7 +364,7 @@ async def create_chat_completion(
             endpoint="/v1/chat/completions",
             model=request_data.model,
             duration_s=round(duration, 3),
-            input_tokens=openai_response.usage.prompt_tokens,
+            input_tokens=bedrock_response.usage.input_tokens or 0,
             output_tokens=openai_response.usage.completion_tokens,
             status_code=200,
             is_streaming=False,
@@ -875,6 +876,8 @@ async def stream_chat_completion(
     usage_recorded = False
     usage_fallback = StreamUsageFallback()
 
+    served = {"model": model}
+
     def _record_stream_usage():
         """Record usage once, from the tokens seen so far.
 
@@ -907,7 +910,9 @@ async def stream_chat_completion(
             record_usage(
                 token_id=token.id,
                 user_id=token.user_id,
-                model=model,
+                # The model that served the stream (Level 2 failover may
+                # have switched), so the tokens are priced at its rates.
+                model=served["model"],
                 request_id=request_id,
                 prompt_tokens=total_input_tokens,
                 completion_tokens=total_output_tokens,
@@ -944,6 +949,7 @@ async def stream_chat_completion(
             if event.actual_model and not actual_model_emitted:
                 yield f": x-actual-model {event.actual_model}\n\n"
                 actual_model_emitted = True
+                served["model"] = event.actual_model
             # Check client disconnect (throttled to avoid overhead on every chunk)
             current_time = time.time()
             if http_request and current_time - last_heartbeat > 1.0:

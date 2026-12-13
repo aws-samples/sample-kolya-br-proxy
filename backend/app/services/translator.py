@@ -571,7 +571,11 @@ class ResponseTranslator:
                 cache_creation_tokens=cache_creation,
             )
 
-        input_tokens = bedrock_response.usage.input_tokens or 0
+        # OpenAI counts cached prompt tokens inside prompt_tokens
+        # (cached_tokens is a subset); Bedrock reports them apart.
+        input_tokens = (
+            (bedrock_response.usage.input_tokens or 0) + cache_creation + cache_read
+        )
         output_tokens = bedrock_response.usage.output_tokens or 0
         usage = UsageInfo(
             prompt_tokens=input_tokens,
@@ -667,6 +671,11 @@ class ResponseTranslator:
                 cache_creation_tokens=cache_creation_input_tokens,
             )
 
+        # prompt_tokens arrives as Bedrock's uncached input; OpenAI's
+        # prompt_tokens includes the cached part.
+        prompt_tokens = (
+            prompt_tokens + cache_creation_input_tokens + cache_read_input_tokens
+        )
         usage = UsageInfo(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
