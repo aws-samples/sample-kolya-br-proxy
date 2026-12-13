@@ -338,7 +338,12 @@ class AnthropicUsage(BaseModel):
 
 
 class AnthropicResponseTextContent(BaseModel):
-    """Text content block in response."""
+    """Text content block in response.
+
+    Extra fields (``citations``) are kept when Claude returns them.
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     type: Literal["text"] = "text"
     text: str
@@ -373,11 +378,18 @@ AnthropicResponseContentBlock = Union[
     AnthropicResponseToolUseContent,
     AnthropicResponseThinkingContent,
     AnthropicResponseRedactedThinkingContent,
+    Dict[str, Any],  # Block types the gateway doesn't model, returned as sent
 ]
 
 
 class AnthropicMessagesResponse(BaseModel):
-    """Anthropic Messages API response."""
+    """Anthropic Messages API response.
+
+    Extra top-level fields (``input_transformations``) are kept when Claude
+    returns them.
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     id: str
     type: Literal["message"] = "message"

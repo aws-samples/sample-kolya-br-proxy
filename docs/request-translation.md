@@ -337,7 +337,7 @@ Anthropic JSON response                   BedrockResponse
 |---|---|---|
 | `content[type="text"]` | `choices[0].message.content` | Concatenated if multiple text blocks |
 | `content[type="tool_use"]` | `choices[0].message.tool_calls[]` | `input` → JSON string `arguments` |
-| `content[type="thinking"]` | Skipped | Not part of OpenAI format |
+| `content[type="thinking"]` | `message.reasoning_content` | Thinking text (empty when display is `omitted`); Converse `reasoningContent` too. Signatures are not returned |
 | `stop_reason="end_turn"` | `finish_reason="stop"` | |
 | `stop_reason="tool_use"` | `finish_reason="tool_calls"` | |
 | `stop_reason="max_tokens"` | `finish_reason="length"` | |
@@ -393,10 +393,10 @@ The `converse_stream` API returns events as dicts with one key per event:
 | `message_start` | (no output) | Captures `input_tokens` for usage tracking |
 | `content_block_start` (text) | (no output) | — |
 | `content_block_start` (tool_use) | `{"delta": {"tool_calls": [...]}}` | Sends tool call ID + name |
-| `content_block_start` (thinking) | Skipped entirely | Thinking blocks filtered out |
+| `content_block_start` (thinking) | — | Block tracked; its deltas become `reasoning_content` |
 | `content_block_delta` (text) | `{"delta": {"content": "..."}}` | Text streaming |
 | `content_block_delta` (partial_json) | `{"delta": {"tool_calls": [...]}}` | Tool args streaming |
-| `content_block_delta` (thinking) | Skipped entirely | — |
+| `content_block_delta` (thinking) | `{"delta": {"reasoning_content": "..."}}` | Converse reasoning deltas too; `signature_delta` is not sent |
 | `message_delta` | (no output) | Captures `output_tokens` |
 | `message_stop` | `{"finish_reason": "stop"}` or `"tool_calls"` | Final chunk |
 | — | `data: [DONE]\n\n` | Stream terminator |
@@ -450,7 +450,7 @@ sequenceDiagram
 |--------|------------|----------------|
 | Auth | `Authorization: Bearer` | `x-api-key` header |
 | Request translation | Complex (role mapping, tool format conversion) | Near-passthrough (same format as Bedrock) |
-| `thinking` blocks | Skipped in response | Preserved in response |
+| `thinking` blocks | Returned as `reasoning_content` (text only) | Preserved in response |
 | `stop_reason` | Mapped to `finish_reason` (`end_turn` → `stop`) | Passed through as-is |
 | Streaming format | `data: {json}\n\n` + `data: [DONE]\n\n` | `event: type\ndata: {json}\n\n` |
 | Error format | `{"error": {"message": "...", "type": "..."}}` | `{"type": "error", "error": {"type": "...", "message": "..."}}` |
@@ -477,6 +477,8 @@ When using the Anthropic Messages API path with extended thinking enabled, the p
 - `redacted_thinking` blocks (with encrypted `data` field) are also passed through
 - The proxy ensures `signature_delta` events are forwarded in streaming responses, so clients receive valid signatures for subsequent turns
 - If a client sends thinking blocks with invalid signatures (e.g., from a different provider), Bedrock will return a `ValidationException`
+- Responses carry every block Claude produced, stream and non-stream: `redacted_thinking` (with its `data`), `citations` on text, and block or delta types the proxy doesn't model are forwarded unchanged, as are `stop_sequence` and `input_transformations`. A non-Claude model's reasoning (Converse) is not returned as a block on this path, so it can't be replayed to Claude
+- When a `budget_tokens` request is converted to adaptive thinking for Claude Opus 4.7 and later, the proxy sets `display: "summarized"` unless the client set `display`: adaptive defaults to `omitted` (empty thinking text) on those models, and a budget request expects to see its reasoning
 
 ### 7.4 Adaptive Thinking Mode
 
@@ -514,7 +516,7 @@ The Anthropic path converts `BedrockStreamEvent` back to Anthropic SSE format, w
 | `content_block_start` | `event: content_block_start` | Includes thinking blocks |
 | `content_block_delta` (text) | `event: content_block_delta` (text_delta) | Native delta format |
 | `content_block_delta` (partial_json) | `event: content_block_delta` (input_json_delta) | Native format |
-| `content_block_delta` (thinking) | `event: content_block_delta` (thinking_delta) | **Preserved** (OpenAI skips) |
+| `content_block_delta` (thinking) | `event: content_block_delta` (thinking_delta) | **Preserved** (OpenAI path: `reasoning_content`) |
 | `content_block_delta` (signature) | `event: content_block_delta` (signature_delta) | **Preserved** — required for multi-turn thinking |
 | `content_block_stop` | `event: content_block_stop` | Direct mapping |
 | `message_delta` | `event: message_delta` | `stop_reason` preserved (no mapping) |

@@ -353,6 +353,23 @@ class RequestTranslator:
                 )
             i += 1
 
+        # Chat responses now carry Claude's reasoning as reasoning_content.
+        # Adaptive thinking defaults to display "omitted" (empty text) on
+        # Claude Opus 4.7 and later, and a Chat client has no other way to
+        # ask for it, so show the summary unless the client chose a display.
+        additional_fields = request.bedrock_additional_model_request_fields
+        thinking = (additional_fields or {}).get("thinking")
+        if (
+            "claude" in request.model.lower()
+            and isinstance(thinking, dict)
+            and thinking.get("type") == "adaptive"
+            and "display" not in thinking
+        ):
+            additional_fields = {
+                **additional_fields,
+                "thinking": {**thinking, "display": "summarized"},
+            }
+
         # Build Bedrock request
         # Use temperature if provided, otherwise use top_p (but not both)
         bedrock_request = BedrockRequest(
@@ -367,7 +384,7 @@ class RequestTranslator:
             system=system_message,
             # Pass through Bedrock-specific parameters
             guardrail_config=request.bedrock_guardrail_config,
-            additional_model_request_fields=request.bedrock_additional_model_request_fields,
+            additional_model_request_fields=additional_fields,
             trace=request.bedrock_trace,
             performance_config=request.bedrock_performance_config,
             prompt_caching=request.bedrock_prompt_caching,
@@ -482,9 +499,16 @@ class ResponseTranslator:
         content = ""
         tool_calls = []
 
+        reasoning_parts = []
         for block in bedrock_response.content:
             if block.type == "thinking":
-                # Skip thinking blocks (not compatible with OpenAI format)
+                # Claude thinking (empty text when display is "omitted").
+                if block.thinking:
+                    reasoning_parts.append(block.thinking)
+                continue
+            if block.type == "reasoning":
+                if block.text:
+                    reasoning_parts.append(block.text)
                 continue
             if block.type == "text" and block.text:
                 content += block.text
@@ -505,6 +529,7 @@ class ResponseTranslator:
             role="assistant",
             content=content if content else None,
             tool_calls=tool_calls if tool_calls else None,
+            reasoning_content="".join(reasoning_parts) or None,
         )
 
         # Map Bedrock stop_reason to a spec-valid OpenAI finish_reason
@@ -554,6 +579,7 @@ class ResponseTranslator:
         delta_content: str = "",
         finish_reason: str | None = None,
         tool_calls: list | None = None,
+        reasoning_content: str = "",
     ) -> str:
         """
         Create OpenAI streaming response chunk in SSE format.
@@ -575,6 +601,8 @@ class ResponseTranslator:
 
         # Build delta
         delta = {}
+        if reasoning_content:
+            delta["reasoning_content"] = reasoning_content
         if delta_content:
             delta["content"] = delta_content
         if tool_calls:

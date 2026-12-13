@@ -362,7 +362,7 @@ Anthropic JSON 响应                       BedrockResponse
 |---|---|---|
 | `content[type="text"]` | `choices[0].message.content` | 多个文本块拼接 |
 | `content[type="tool_use"]` | `choices[0].message.tool_calls[]` | `input` → JSON 字符串 `arguments` |
-| `content[type="thinking"]` | 跳过 | 不属于 OpenAI 格式 |
+| `content[type="thinking"]` | `message.reasoning_content` | thinking 文本（display 为 `omitted` 时为空）；Converse 的 `reasoningContent` 也一样。不返回签名 |
 | `stop_reason="end_turn"` | `finish_reason="stop"` | |
 | `stop_reason="tool_use"` | `finish_reason="tool_calls"` | |
 | `stop_reason="max_tokens"` | `finish_reason="length"` | |
@@ -418,10 +418,10 @@ Anthropic JSON 响应                       BedrockResponse
 | `message_start` | （无输出） | 捕获 `input_tokens` 用于用量统计 |
 | `content_block_start`（text） | （无输出） | — |
 | `content_block_start`（tool_use） | `{"delta": {"tool_calls": [...]}}` | 发送工具调用 ID + 名称 |
-| `content_block_start`（thinking） | 完全跳过 | thinking 块被过滤 |
+| `content_block_start`（thinking） | — | 记录该块，后续 delta 转成 `reasoning_content` |
 | `content_block_delta`（text） | `{"delta": {"content": "..."}}` | 文本流式输出 |
 | `content_block_delta`（partial_json） | `{"delta": {"tool_calls": [...]}}` | 工具参数流式输出 |
-| `content_block_delta`（thinking） | 完全跳过 | — |
+| `content_block_delta`（thinking） | `{"delta": {"reasoning_content": "..."}}` | Converse 的推理 delta 也一样；不发送 `signature_delta` |
 | `message_delta` | （无输出） | 捕获 `output_tokens` |
 | `message_stop` | `{"finish_reason": "stop"}` 或 `"tool_calls"` | 最终 chunk |
 | — | `data: [DONE]\n\n` | 流结束标记 |
@@ -475,7 +475,7 @@ sequenceDiagram
 |------|-----------|---------------|
 | 认证 | `Authorization: Bearer` | `x-api-key` 请求头 |
 | 请求转换 | 复杂（角色映射、工具格式转换） | 近乎直通（与 Bedrock 格式相同） |
-| `thinking` 块 | 响应中跳过 | 响应中保留 |
+| `thinking` 块 | 作为 `reasoning_content` 返回（仅文本） | 响应中保留 |
 | `stop_reason` | 映射为 `finish_reason`（`end_turn` → `stop`） | 原样传递 |
 | 流式格式 | `data: {json}\n\n` + `data: [DONE]\n\n` | `event: type\ndata: {json}\n\n` |
 | 错误格式 | `{"error": {"message": "...", "type": "..."}}` | `{"type": "error", "error": {"type": "...", "message": "..."}}` |
@@ -502,6 +502,8 @@ sequenceDiagram
 - `redacted_thinking` 块（包含加密的 `data` 字段）也会被透传
 - 代理确保流式响应中的 `signature_delta` 事件被转发，使客户端在后续轮次中获得有效的签名
 - 如果客户端发送的 thinking 块包含无效签名（例如来自其他提供商），Bedrock 会返回 `ValidationException`
+- 响应里带回 Claude 生成的所有块，流式和非流式都一样：`redacted_thinking`（含 `data`）、text 上的 `citations`，以及代理没有建模的块类型和 delta 类型都原样转发，`stop_sequence` 和 `input_transformations` 也一样。非 Claude 模型（Converse）的推理不会在这条路径上作为块返回，避免被回传给 Claude
+- `budget_tokens` 请求在 Claude Opus 4.7 及之后的模型上被转换成 adaptive thinking 时，如果客户端没设 `display`，代理会设成 `display: "summarized"`：这些模型上 adaptive 默认是 `omitted`（thinking 文本为空），而用 budget 的请求期望看到推理内容
 
 ### 8.4 自适应思考模式
 
@@ -539,7 +541,7 @@ Anthropic 路径将 `BedrockStreamEvent` 转回 Anthropic SSE 格式，本质上
 | `content_block_start` | `event: content_block_start` | 包含 thinking 块 |
 | `content_block_delta`（text） | `event: content_block_delta`（text_delta） | 原生 delta 格式 |
 | `content_block_delta`（partial_json） | `event: content_block_delta`（input_json_delta） | 原生格式 |
-| `content_block_delta`（thinking） | `event: content_block_delta`（thinking_delta） | **保留**（OpenAI 跳过） |
+| `content_block_delta`（thinking） | `event: content_block_delta`（thinking_delta） | **保留**（OpenAI 路径为 `reasoning_content`） |
 | `content_block_delta`（signature） | `event: content_block_delta`（signature_delta） | **保留** — 多轮 thinking 必需 |
 | `content_block_stop` | `event: content_block_stop` | 直接映射 |
 | `message_delta` | `event: message_delta` | `stop_reason` 保留（无映射） |

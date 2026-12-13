@@ -100,7 +100,14 @@ class BedrockRequest(BaseModel):
 
 
 class BedrockContentBlock(BaseModel):
-    """Content block in Bedrock response."""
+    """Content block in Bedrock response.
+
+    Fields this model doesn't name (``citations`` on text, server tool
+    result payloads, block types added later) are kept, so the Messages
+    endpoint returns the block Claude produced.
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     type: str  # "text", "tool_use", "image", "thinking", "redacted_thinking"
     text: Optional[str] = None
@@ -139,6 +146,9 @@ class BedrockResponse(BaseModel):
     stop_reason: Optional[str] = None
     stop_sequence: Optional[str] = None
     usage: BedrockUsage
+    # Thinking blocks the API left out of the request, and why (beta
+    # thinking-binding-controls); returned to the client unchanged.
+    input_transformations: Optional[List[Dict[str, Any]]] = None
 
 
 class BedrockStreamEvent(BaseModel):
