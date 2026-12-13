@@ -4,7 +4,7 @@ OpenAI API compatible request/response schemas.
 
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.schemas.common import ModelId
 
 
@@ -25,7 +25,13 @@ class ContentPart(BaseModel):
 
 
 class ToolCall(BaseModel):
-    """Tool call in OpenAI format."""
+    """Tool call in OpenAI format.
+
+    Vendor fields are kept so they round-trip, e.g. Gemini's
+    ``extra_content.google.thought_signature``.
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     id: str
     type: Literal["function"] = "function"
@@ -61,18 +67,25 @@ class ChatCompletionRequest(BaseModel):
 
     model: ModelId
     messages: List[ChatMessage]
-    temperature: Optional[float] = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: Optional[float] = Field(default=1.0, ge=0.0, le=1.0)
-    n: Optional[int] = Field(default=1, ge=1)
+    # Sampling fields have no default: a field the client didn't send is not
+    # sent upstream, so the model's own default applies and models that
+    # reject the field never see it.
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+    top_p: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    n: Optional[int] = Field(default=None, ge=1)
     stream: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None
     max_tokens: Optional[int] = Field(default=None, ge=1)
-    presence_penalty: Optional[float] = Field(default=0.0, ge=-2.0, le=2.0)
-    frequency_penalty: Optional[float] = Field(default=0.0, ge=-2.0, le=2.0)
+    # Newer OpenAI name for max_tokens; wins when both are set.
+    max_completion_tokens: Optional[int] = Field(default=None, ge=1)
+    presence_penalty: Optional[float] = Field(default=None, ge=-2.0, le=2.0)
+    frequency_penalty: Optional[float] = Field(default=None, ge=-2.0, le=2.0)
     user: Optional[str] = None
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Union[str, Dict[str, Any]]] = None
     response_format: Optional[Dict[str, Any]] = None
+    # GPT models (Responses API reasoning.effort).
+    reasoning_effort: Optional[str] = None
     # Bedrock service tier, e.g. "ultrafast" (GPT-6 Astra / GPT-6.1 Sol).
     # Forwarded to the Responses API and used to bill the served tier.
     service_tier: Optional[str] = None

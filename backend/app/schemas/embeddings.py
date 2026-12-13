@@ -56,7 +56,8 @@ class OpenAIEmbeddingRequest(BaseModel):
     model: ModelId
     input: str | list[str | dict[str, Any]]
     dimensions: int | None = None
-    encoding_format: Literal["float"] = "float"
+    # The OpenAI SDKs send "base64" unless the caller picks "float".
+    encoding_format: Literal["float", "base64"] | None = "float"
     user: str | None = None
     purpose: str | None = None
 

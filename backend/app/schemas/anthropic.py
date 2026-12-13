@@ -4,7 +4,7 @@ Anthropic Messages API compatible request/response schemas.
 
 from typing import Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.schemas.common import ModelId
 
 
@@ -169,26 +169,47 @@ AnthropicContentBlock = Union[
 class AnthropicMessage(BaseModel):
     """Message in Anthropic format.
 
-    The Anthropic spec only allows ``user``/``assistant`` here, but some clients
-    (notably Claude Code) inject a ``system`` message into the ``messages`` array
-    instead of the top-level ``system`` field. ``role`` accepts ``system`` so
-    those requests parse; ``AnthropicMessagesRequest`` then hoists any such
-    messages into the top-level ``system`` field before validation completes, so
-    downstream code never sees a ``system`` role in ``messages``.
+    Some clients (notably Claude Code) inject a ``system`` message into the
+    ``messages`` array instead of the top-level ``system`` field. ``role``
+    accepts ``system`` so those requests parse; ``AnthropicMessagesRequest``
+    then hoists such messages into the top-level ``system`` field. The one
+    exception is a system message that carries ``output_config`` (per-turn
+    effort, a Bedrock beta): it only means something where the client put it,
+    so it stays in ``messages``.
     """
 
     role: Literal["user", "assistant", "system"]
     content: Union[str, List[AnthropicContentBlock]]
+    output_config: Optional[Dict[str, Any]] = None
 
 
 class AnthropicToolDefinition(BaseModel):
-    """Tool definition in Anthropic format."""
+    """Tool definition in Anthropic format.
 
-    name: str
+    Custom tools carry ``name`` and ``input_schema``. Anthropic-defined tools
+    (``bash_20250124``, ``text_editor_*``, ``memory_*``, ``computer_*``,
+    toolsets, ...) carry a ``type`` instead and are forwarded to Claude as
+    sent, which is why unknown fields are kept.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    type: Optional[str] = None
+    name: Optional[str] = None
     description: Optional[str] = None
-    input_schema: Dict[str, Any]
+    input_schema: Optional[Dict[str, Any]] = None
     cache_control: Optional[Dict[str, str]] = None
     strict: Optional[bool] = None
+
+    @property
+    def is_custom(self) -> bool:
+        return self.type in (None, "custom")
+
+    @model_validator(mode="after")
+    def _require_custom_tool_fields(self):
+        if self.is_custom and (not self.name or self.input_schema is None):
+            raise ValueError("custom tools require name and input_schema")
+        return self
 
 
 class AnthropicSystemBlock(BaseModel):
@@ -200,9 +221,16 @@ class AnthropicSystemBlock(BaseModel):
 
 
 class AnthropicThinkingConfig(BaseModel):
-    """Thinking configuration."""
+    """Thinking configuration.
 
-    type: Literal["enabled", "disabled", "adaptive"] = "enabled"
+    Fields beyond ``type`` and ``budget_tokens`` (``display``,
+    ``block_binding``, and whatever Anthropic adds next) are kept and
+    forwarded unchanged; ``type`` is a plain string for the same reason.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    type: str = "enabled"
     budget_tokens: Optional[int] = None
 
 
@@ -223,17 +251,22 @@ class AnthropicMessagesRequest(BaseModel):
     disable_parallel_tool_use: Optional[bool] = None
     metadata: Optional[Dict[str, Any]] = None
     thinking: Optional[AnthropicThinkingConfig] = None
+    # effort / format / task_budget; forwarded to Claude unchanged.
+    output_config: Optional[Dict[str, Any]] = None
 
     @model_validator(mode="before")
     @classmethod
     def _hoist_system_messages(cls, data: Any) -> Any:
-        """Move any ``system`` role messages into the top-level ``system`` field.
+        """Move ``system`` role messages into the top-level ``system`` field.
 
         Some clients (e.g. Claude Code) put a ``system`` message inside the
-        ``messages`` array rather than the top-level ``system`` field, which the
-        Anthropic spec disallows. To stay compatible, pull those out, prepend
-        their text to ``system``, and leave ``messages`` with only
-        ``user``/``assistant`` entries — transparent to all downstream logic.
+        ``messages`` array rather than the top-level ``system`` field, which
+        older models reject. To stay compatible, pull those out and prepend
+        their text to ``system``.
+
+        A system message that carries ``output_config`` stays where it is:
+        it is a per-turn setting (Bedrock's per-turn effort beta) that only
+        applies at its position, and hoisting it would drop the setting.
         """
         if not isinstance(data, dict):
             return data
@@ -244,7 +277,11 @@ class AnthropicMessagesRequest(BaseModel):
         system_contents: List[Any] = []
         kept: List[Any] = []
         for msg in messages:
-            if isinstance(msg, dict) and msg.get("role") == "system":
+            if (
+                isinstance(msg, dict)
+                and msg.get("role") == "system"
+                and not msg.get("output_config")
+            ):
                 system_contents.append(msg.get("content"))
             else:
                 kept.append(msg)

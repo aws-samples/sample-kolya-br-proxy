@@ -165,6 +165,26 @@ def _format_model_entry(model_id: str, display_name: str) -> Optional[Dict]:
 # Request conversion: OpenAI format → Gemini native
 # ---------------------------------------------------------------------------
 
+# Gemini 3 and later reject a function-call turn sent back without the
+# thoughtSignature the model returned. Google documents this placeholder for
+# turns whose real signature is not available; it costs some reasoning
+# quality, so real signatures (round-tripped via extra_content) win.
+_THOUGHT_SIGNATURE_PLACEHOLDER = "skip_thought_signature_validator"
+
+
+def _requires_thought_signatures(model: str) -> bool:
+    match = re.search(r"gemini-([0-9]+)", model or "")
+    # pi-lens-ignore: unchecked-numeric-parse-python -- group is [0-9]+ by regex
+    return bool(match) and int(match.group(1)) >= 3
+
+
+def _tool_call_thought_signature(tool_call: Dict[str, Any]) -> Optional[str]:
+    """Signature a client echoes back, in Google's OpenAI-compatible shape."""
+    extra = tool_call.get("extra_content")
+    google = extra.get("google") if isinstance(extra, dict) else None
+    signature = google.get("thought_signature") if isinstance(google, dict) else None
+    return signature if isinstance(signature, str) and signature else None
+
 
 def _content_part_to_gemini(part: Dict[str, Any]) -> Dict[str, Any]:
     """Convert a single OpenAI ContentPart dict to a Gemini Part dict."""
@@ -207,6 +227,7 @@ def _msg_content_to_parts(content: Any) -> List[Dict[str, Any]]:
 
 def _openai_messages_to_gemini(
     messages: List[Dict[str, Any]],
+    model: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     Convert OpenAI messages array to Gemini (systemInstruction, contents).
@@ -215,10 +236,11 @@ def _openai_messages_to_gemini(
       system     → systemInstruction.parts
       user       → contents entry with role "user"
       assistant  → contents entry with role "model"
-                   (tool_calls → functionCall parts)
+                   (tool_calls → functionCall parts, with their thoughtSignature)
       tool       → contents entry with role "user" and functionResponse parts
                    (consecutive tool messages are merged into one user turn)
     """
+    needs_signature = _requires_thought_signatures(model)
     # Pre-build tool_call_id → function_name map from assistant messages
     tc_id_to_name: Dict[str, str] = {}
     for msg in messages:
@@ -244,6 +266,13 @@ def _openai_messages_to_gemini(
             tc_id = msg.get("tool_call_id", "")
             fn_name = tc_id_to_name.get(tc_id, tc_id)
             raw = content or ""
+            if isinstance(raw, list):
+                # Multimodal tool output: functionResponse carries the text.
+                raw = "\n".join(
+                    part.get("text", "")
+                    for part in raw
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
             try:
                 result = json.loads(raw) if isinstance(raw, str) else raw
             except (json.JSONDecodeError, TypeError):
@@ -276,7 +305,22 @@ def _openai_messages_to_gemini(
                 args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
             except (json.JSONDecodeError, TypeError):
                 args = {}
-            parts.append({"functionCall": {"name": fn.get("name", ""), "args": args}})
+            call_part: Dict[str, Any] = {
+                "functionCall": {"name": fn.get("name", ""), "args": args}
+            }
+            signature = _tool_call_thought_signature(tc)
+            if signature:
+                call_part["thoughtSignature"] = signature
+            parts.append(call_part)
+
+        call_parts = [part for part in parts if "functionCall" in part]
+        if (
+            needs_signature
+            and call_parts
+            and not any("thoughtSignature" in part for part in call_parts)
+        ):
+            # Only the first call of a parallel set carries the signature.
+            call_parts[0]["thoughtSignature"] = _THOUGHT_SIGNATURE_PLACEHOLDER
 
         if not parts:
             parts = [{"text": ""}]
@@ -333,10 +377,12 @@ def _openai_to_gemini_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     Supported mappings:
       messages            → contents + systemInstruction
-      max_tokens          → generationConfig.maxOutputTokens
+      max_completion_tokens / max_tokens → generationConfig.maxOutputTokens
       temperature         → generationConfig.temperature
       top_p               → generationConfig.topP
+      top_k               → generationConfig.topK
       stop                → generationConfig.stopSequences
+      response_format     → generationConfig.responseMimeType (+ responseJsonSchema)
       tools               → tools[].functionDeclarations
       tool_choice         → toolConfig.functionCallingConfig
 
@@ -344,7 +390,9 @@ def _openai_to_gemini_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
     are silently ignored — no filtering needed in the caller.
     """
     messages = payload.get("messages") or []
-    system_instruction, contents = _openai_messages_to_gemini(messages)
+    system_instruction, contents = _openai_messages_to_gemini(
+        messages, payload.get("model", "")
+    )
 
     body: Dict[str, Any] = {"contents": contents}
 
@@ -353,15 +401,24 @@ def _openai_to_gemini_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     # generationConfig
     gen: Dict[str, Any] = {}
-    if payload.get("max_tokens") is not None:
-        gen["maxOutputTokens"] = payload["max_tokens"]
+    max_tokens = payload.get("max_completion_tokens") or payload.get("max_tokens")
+    if max_tokens is not None:
+        gen["maxOutputTokens"] = max_tokens
     if payload.get("temperature") is not None:
         gen["temperature"] = payload["temperature"]
     if payload.get("top_p") is not None:
         gen["topP"] = payload["top_p"]
+    if payload.get("top_k") is not None:
+        gen["topK"] = payload["top_k"]
     stop = payload.get("stop")
     if stop:
         gen["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)
+    response_format = payload.get("response_format") or {}
+    if response_format.get("type") in ("json_object", "json_schema"):
+        gen["responseMimeType"] = "application/json"
+        schema = (response_format.get("json_schema") or {}).get("schema")
+        if response_format.get("type") == "json_schema" and isinstance(schema, dict):
+            gen["responseJsonSchema"] = schema
     if gen:
         body["generationConfig"] = gen
 
@@ -415,16 +472,20 @@ def _gemini_parts_to_openai(
             texts.append(part["text"])
         elif "functionCall" in part:
             fc = part["functionCall"]
-            tool_calls.append(
-                {
-                    "id": f"call_{uuid.uuid4().hex[:16]}",
-                    "type": "function",
-                    "function": {
-                        "name": fc.get("name", ""),
-                        "arguments": json.dumps(fc.get("args") or {}),
-                    },
+            tool_call: Dict[str, Any] = {
+                "id": f"call_{uuid.uuid4().hex[:16]}",
+                "type": "function",
+                "function": {
+                    "name": fc.get("name", ""),
+                    "arguments": json.dumps(fc.get("args") or {}),
+                },
+            }
+            if part.get("thoughtSignature"):
+                # Google's OpenAI-compatible shape; clients echo it back.
+                tool_call["extra_content"] = {
+                    "google": {"thought_signature": part["thoughtSignature"]}
                 }
-            )
+            tool_calls.append(tool_call)
         elif "inlineData" in part:
             d = part["inlineData"]
             mime = d.get("mimeType", "image/png")
@@ -483,7 +544,8 @@ def _gemini_response_to_openai(
                 msg_content.append({"type": "text", "text": text})
             msg_content.extend(image_parts)
         elif tool_calls:
-            msg_content = None  # OpenAI spec: null content when tool_calls present
+            # Text written alongside the calls stays; null when there is none.
+            msg_content = text or None
         else:
             msg_content = text if text is not None else ""
 
@@ -515,11 +577,17 @@ def _gemini_chunk_to_sse(
     model: str,
     chunk_id: str,
     created: int,
+    state: Optional[Dict[str, int]] = None,
 ) -> str:
     """
     Convert one parsed Gemini SSE chunk to OpenAI SSE line(s).
     Returns an empty string if there is nothing to emit.
+
+    *state* carries the next tool-call index across the chunks of one stream,
+    so calls arriving in separate chunks get distinct indexes.
     """
+    if state is None:
+        state = {}
     candidates = chunk_data.get("candidates") or []
     usage_meta = chunk_data.get("usageMetadata") or {}
     out: List[str] = []
@@ -537,18 +605,14 @@ def _gemini_chunk_to_sse(
                 content_list.append({"type": "text", "text": text})
             content_list.extend(image_parts)
             delta["content"] = content_list
-        elif tool_calls:
-            delta["tool_calls"] = [
-                {
-                    "index": j,
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": tc["function"],
-                }
-                for j, tc in enumerate(tool_calls)
-            ]
         elif text is not None:
             delta["content"] = text
+        if tool_calls:
+            delta["tool_calls"] = []
+            for tc in tool_calls:
+                index = state.get("next_tool_call_index", 0)
+                state["next_tool_call_index"] = index + 1
+                delta["tool_calls"].append({"index": index, **tc})
 
         if tool_calls and finish_reason_raw == "STOP":
             finish_reason: Optional[str] = "tool_calls"
@@ -744,6 +808,7 @@ class GeminiClient:
         chunk_id = f"chatcmpl-{uuid.uuid4().hex}"
         # pi-lens-ignore: unchecked-numeric-parse-python -- time.time() is a float
         created = int(time.time())
+        stream_state: Dict[str, int] = {}
 
         async with httpx.AsyncClient(timeout=3600) as client:
             async with client.stream(
@@ -769,7 +834,9 @@ class GeminiClient:
                         chunk_data = json.loads(json_str)
                     except json.JSONDecodeError:
                         continue
-                    sse = _gemini_chunk_to_sse(chunk_data, model, chunk_id, created)
+                    sse = _gemini_chunk_to_sse(
+                        chunk_data, model, chunk_id, created, stream_state
+                    )
                     if sse:
                         yield sse
 

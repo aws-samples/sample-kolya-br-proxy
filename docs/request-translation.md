@@ -76,7 +76,7 @@ sequenceDiagram
 
 | OpenAI Message | BedrockMessage | Notes |
 |---|---|---|
-| `role: "system"` | Extracted to `BedrockRequest.system` (top-level string) | Only the last system message is used |
+| `role: "system"` | Extracted to `BedrockRequest.system` (top-level string) | All system / developer messages are joined in order |
 | `role: "user"` (string content) | `role: "user", content: "..."` | Direct pass-through |
 | `role: "user"` (array content) | `role: "user", content: [BedrockContentPart...]` | Multimodal: text + images |
 | `role: "assistant"` (plain text) | `role: "assistant", content: "..."` | Direct pass-through |
@@ -119,9 +119,10 @@ OpenAI tool message:                        Bedrock content part:
 
 | OpenAI | BedrockRequest | Behavior |
 |---|---|---|
-| `temperature` | `temperature` | Direct mapping (0.0 - 1.0) |
+| `temperature` | `temperature` | Direct mapping (0.0 - 1.0); not sent when the client leaves it unset |
 | `top_p` | `top_p` | **Only if `temperature` is not set** (mutually exclusive on Bedrock) |
-| `max_tokens` | `max_tokens` | Default 4096 if not set |
+| `max_completion_tokens` / `max_tokens` | `max_tokens` | `max_completion_tokens` wins; default 4096 if neither is set |
+| `response_format` (`json_schema`, `strict: true`) | `response_format_schema` → `output_config.format` | Claude models with structured-output support only; not applied on Converse |
 | `stop` (string or array) | `stop_sequences` (array) | String wrapped in array |
 | `tools` | `tools` | `parameters` → `input_schema` |
 | `tool_choice: "auto"` | `{"type": "auto"}` | |
@@ -694,14 +695,15 @@ sequenceDiagram
 |---|---|---|
 | `messages[role=system]` | `systemInstruction.parts[{text}]` | Merged from all system messages |
 | `messages[role=user]` | `contents[role=user].parts` | Text or multimodal parts |
-| `messages[role=assistant]` | `contents[role=model].parts` | `tool_calls` → `functionCall` parts |
+| `messages[role=assistant]` | `contents[role=model].parts` | `tool_calls` → `functionCall` parts; `extra_content.google.thought_signature` → `thoughtSignature` (Gemini 3+ gets Google's placeholder when missing) |
 | `messages[role=tool]` | `contents[role=user].parts[functionResponse]` | Consecutive tool messages merged into one user turn |
 | `content: [{type:"image_url", image_url:{url:"data:…"}}]` | `parts[{inlineData:{mimeType, data}}]` | Base64 data URI decoded |
 | `content: [{type:"image_url", image_url:{url:"https://…"}}]` | `parts[{fileData:{mimeType, fileUri}}]` | Regular URL passed as fileData |
-| `max_tokens` | `generationConfig.maxOutputTokens` | |
-| `temperature` | `generationConfig.temperature` | |
-| `top_p` | `generationConfig.topP` | |
+| `max_completion_tokens` / `max_tokens` | `generationConfig.maxOutputTokens` | `max_completion_tokens` wins |
+| `temperature` | `generationConfig.temperature` | Not sent when unset |
+| `top_p` | `generationConfig.topP` | Not sent when unset |
 | `stop` (str or list) | `generationConfig.stopSequences` | |
+| `response_format` (`json_object` / `json_schema`) | `generationConfig.responseMimeType` (+ `responseJsonSchema`) | |
 | `tools[].function` | `tools[0].functionDeclarations[]` | All functions in one tools entry |
 | `tool_choice: "none"` | `toolConfig.functionCallingConfig.mode: NONE` | |
 | `tool_choice: "auto"` | `toolConfig.functionCallingConfig.mode: AUTO` | |
@@ -714,7 +716,7 @@ sequenceDiagram
 | Gemini | OpenAI | Notes |
 |---|---|---|
 | `candidates[i].content.parts[text]` | `choices[i].message.content` | Concatenated if multiple text parts |
-| `candidates[i].content.parts[functionCall]` | `choices[i].message.tool_calls[]` | `args` → JSON-serialized `arguments` |
+| `candidates[i].content.parts[functionCall]` | `choices[i].message.tool_calls[]` | `args` → JSON-serialized `arguments`; `thoughtSignature` → `extra_content.google.thought_signature`; text in the same reply stays in `content` |
 | `candidates[i].content.parts[inlineData]` | `choices[i].message.content` (array) | `{type:"image_url", image_url:{url:"data:<mime>;base64,<data>"}}` |
 | `candidates[i].content.parts[thought:true]` | **Skipped** | Internal reasoning tokens not forwarded |
 | `candidates[i].finishReason: STOP` | `finish_reason: stop` | |

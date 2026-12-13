@@ -132,10 +132,11 @@ class RequestTranslator:
         ) -> str | list[BedrockContentPart]:
             if current is None:
                 return new
-            # Retain the legacy last-system-message behavior unless a structured
-            # value is required to preserve an explicit cache boundary.
+            # Every system / developer message applies, in order. Plain
+            # strings are joined; structured parts are kept when a client
+            # marked an explicit cache boundary.
             if isinstance(current, str) and isinstance(new, str):
-                return new
+                return "\n\n".join(text for text in (current, new) if text)
 
             def as_parts(
                 value: str | list[BedrockContentPart],
@@ -355,7 +356,7 @@ class RequestTranslator:
         # Build Bedrock request
         # Use temperature if provided, otherwise use top_p (but not both)
         bedrock_request = BedrockRequest(
-            max_tokens=request.max_tokens or 4096,
+            max_tokens=request.max_completion_tokens or request.max_tokens or 4096,
             messages=messages,
             temperature=request.temperature
             if request.temperature is not None
@@ -397,6 +398,22 @@ class RequestTranslator:
                 bedrock_request.stop_sequences = [request.stop]
             else:
                 bedrock_request.stop_sequences = request.stop
+
+        # response_format: a strict json_schema becomes Claude's
+        # output_config.format (gated per model in the body builder). Bedrock
+        # enforces every schema strictly, so non-strict schemas and
+        # json_object, which Claude has no mode for, are not sent.
+        response_format = request.response_format or {}
+        if response_format.get("type") == "json_schema":
+            json_schema = response_format.get("json_schema") or {}
+            if json_schema.get("strict") and isinstance(
+                json_schema.get("schema"), dict
+            ):
+                bedrock_request.response_format_schema = json_schema["schema"]
+            else:
+                logger.info("response_format json_schema without strict: not applied")
+        elif response_format.get("type") == "json_object":
+            logger.info("response_format json_object has no Bedrock equivalent")
 
         # Convert tools if provided
         if request.tools:
