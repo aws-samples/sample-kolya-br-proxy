@@ -1081,14 +1081,16 @@ class BedrockClient:
         Cached prefixes are tools, then system, then messages. Putting a
         per-key marker at the head of ``system`` makes every system or
         message breakpoint key-specific. A breakpoint on the tools alone
-        would still end before the marker, so it is moved to the end of the
-        system blocks, which caches the same tools plus the marker.
+        would still end before the marker, so it is moved onto the marker
+        block itself, which caches the same tools plus the marker and
+        nothing that follows (system text after it may change per request).
 
-        Requests with no breakpoint are left untouched: nothing is cached.
+        The marker goes on every request, breakpoint or not. Whether a
+        request carries a breakpoint changes from turn to turn (the first
+        turn often has nothing to mark), and a system prompt that gains the
+        marker mid-conversation rewrites the cached prefix and invalidates
+        every replayed thinking block.
         """
-        if not BedrockClient._body_has_cache_control(body):
-            return
-
         moved = None
         for tool in body.get("tools") or []:
             if isinstance(tool, dict) and "cache_control" in tool:
@@ -1102,12 +1104,74 @@ class BedrockClient:
         else:
             blocks = []
 
-        blocks.insert(0, {"type": "text", "text": marker_text(scope)})
-
-        last = blocks[-1]
-        if moved is not None and isinstance(last, dict) and "cache_control" not in last:
-            last["cache_control"] = moved
+        marker = {"type": "text", "text": marker_text(scope)}
+        if moved is not None:
+            marker["cache_control"] = moved
+        blocks.insert(0, marker)
         body["system"] = blocks
+
+    @staticmethod
+    def _merge_unsupported_system(request: BedrockRequest, model_id: str | None):
+        """Messages and system for *model_id*, with system messages it can't read merged.
+
+        The request translators already leave a mid-conversation system
+        message in place only for Claude models that read one. A request can
+        still reach a model that doesn't - a fallback model, a Converse-only
+        family - so text-carrying system messages (not the per-turn
+        ``output_config`` ones) are appended to the top-level system here,
+        in order, rather than failing with a 400.
+        """
+        from app.schemas.bedrock import BedrockContentPart
+        from app.services.system_messages import supports_mid_conversation_system
+
+        messages = list(request.messages)
+        system = request.system
+        if not model_id or supports_mid_conversation_system(model_id):
+            return messages, system
+        if not any(m.role == "system" and not m.output_config for m in messages):
+            return messages, system
+
+        kept = []
+        merged_parts: list = []
+        for msg in messages:
+            if msg.role != "system" or msg.output_config:
+                kept.append(msg)
+                continue
+            if isinstance(msg.content, str):
+                if msg.content:
+                    merged_parts.append(
+                        BedrockContentPart(type="text", text=msg.content)
+                    )
+            else:
+                merged_parts.extend(
+                    part
+                    for part in msg.content
+                    if isinstance(part, BedrockContentPart)
+                    and part.type == "text"
+                    and (part.text or part.cache_control)
+                )
+        logger.warning(
+            f"{model_id} does not take mid-conversation system messages: "
+            "merged into the top-level system"
+        )
+        if not merged_parts:
+            return kept, system
+
+        if any(part.cache_control for part in merged_parts) or isinstance(system, list):
+            parts = (
+                [BedrockContentPart(type="text", text=system)]
+                if isinstance(system, str) and system
+                else list(system or [])
+            )
+            for part in merged_parts:
+                text = part.text or ""
+                parts.append(
+                    part.model_copy(update={"text": f"\n\n{text}" if parts else text})
+                )
+            return kept, parts
+        texts = [system] if system else []
+        texts.extend(part.text for part in merged_parts if part.text)
+        return kept, "\n\n".join(texts)
 
     @staticmethod
     @reject_malformed
@@ -1121,9 +1185,13 @@ class BedrockClient:
         """
         from app.schemas.bedrock import BedrockContentPart
 
+        source_messages, source_system = BedrockClient._merge_unsupported_system(
+            request, model_id
+        )
+
         # --- messages ---
         messages = []
-        for msg in request.messages:
+        for msg in source_messages:
             if isinstance(msg.content, str):
                 entry: dict = {"role": msg.role, "content": msg.content}
             elif isinstance(msg.content, list):
@@ -1148,15 +1216,15 @@ class BedrockClient:
         }
 
         # --- optional scalar fields ---
-        if request.system:
-            if isinstance(request.system, str):
-                body["system"] = request.system
+        if source_system:
+            if isinstance(source_system, str):
+                body["system"] = source_system
             else:
                 body["system"] = [
                     part.model_dump(exclude_none=True)
                     if isinstance(part, BedrockContentPart)
                     else part
-                    for part in request.system
+                    for part in source_system
                 ]
         if request.temperature is not None:
             body["temperature"] = request.temperature

@@ -58,9 +58,11 @@ def test_same_key_keeps_a_stable_prefix():
     assert _body("key-a")["system"] == _body("key-a")["system"]
 
 
-def test_tool_breakpoint_moves_behind_the_marker():
+def test_tool_breakpoint_moves_onto_the_marker():
     body = _body("key-a")
     assert all("cache_control" not in t for t in body["tools"])
+    # The tools entry now ends at the marker, so it caches tools + marker.
+    assert "cache_control" in body["system"][0]
     assert "cache_control" in body["system"][-1]
 
 
@@ -76,9 +78,73 @@ def test_marker_added_when_client_sent_no_system():
     assert body["system"][-1].get("cache_control") is not None
 
 
-def test_uncached_request_left_untouched():
+def test_marker_added_even_without_a_breakpoint():
     body = _body("key-a", tools=False, system=None, auto_cache=False)
-    assert "system" not in body
+    assert body["system"] == [{"type": "text", "text": body["system"][0]["text"]}]
+    assert body["system"][0]["text"].startswith("[cache scope ")
+    assert _breakpoints(body) == 0
+
+
+def _strip_cache_control(value):
+    if isinstance(value, dict):
+        return {
+            k: _strip_cache_control(v) for k, v in value.items() if k != "cache_control"
+        }
+    if isinstance(value, list):
+        return [_strip_cache_control(v) for v in value]
+    return value
+
+
+def test_system_prefix_stable_when_breakpoints_come_and_go():
+    """Turn 1 often has nothing to mark; turn 2 does. The prompt must not change."""
+    first = _body("key-a", tools=False, system=None, auto_cache=True)
+    req = AnthropicRequestTranslator.to_bedrock(
+        AnthropicMessagesRequest.model_validate(
+            {
+                "model": MODEL,
+                "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        )
+    )
+    req.auto_cache = True
+    req.cache_scope = "key-a"
+    turn1 = BedrockClient._build_anthropic_body(req, model_id=MODEL)
+    assert _breakpoints(turn1) == 0
+    assert _breakpoints(first) > 0
+    assert _strip_cache_control(turn1["system"]) == _strip_cache_control(
+        first["system"]
+    )
+
+
+def test_moved_tool_breakpoint_does_not_cover_later_system_text():
+    req = AnthropicRequestTranslator.to_bedrock(
+        AnthropicMessagesRequest.model_validate(
+            {
+                "model": MODEL,
+                "max_tokens": 16,
+                "system": [
+                    {"type": "text", "text": "static instructions"},
+                    {"type": "text", "text": "Current time: 10:00"},
+                ],
+                "tools": [
+                    {
+                        "name": "lookup",
+                        "description": "d",
+                        "input_schema": {"type": "object"},
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    }
+                ],
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        )
+    )
+    req.auto_cache = False
+    req.cache_scope = "key-a"
+    body = BedrockClient._build_anthropic_body(req, model_id=MODEL)
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+    assert all("cache_control" not in block for block in body["system"][1:])
+    assert _breakpoints(body) == 1
 
 
 def test_client_breakpoint_on_user_message_is_scoped():

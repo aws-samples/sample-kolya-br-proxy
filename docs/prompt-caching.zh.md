@@ -585,3 +585,7 @@ DEBUG  Prompt cache check: auto_cache=None, server_default=True, should_inject=T
 ### 适用范围
 
 自动注入仅对 Anthropic 模型（通过 `invoke_model` 路由）生效。使用 Converse API 的非 Anthropic 模型不受影响。
+
+### 按 key 隔离缓存
+
+所有 API key 共用网关的 AWS 账号，而 Bedrock 的提示词缓存按账号划分。开启 `PROMPT_CACHE_TENANT_ISOLATION` 后，每个 Claude 请求的 `system` 开头都会加一个按 key 生成的 `[cache scope …]` 文本块，不同 key 的缓存前缀永远不会互相命中。这个标记**每个请求都加**，不管请求有没有断点：如果只在出现断点时才加，system 会在轮次之间变化，缓存要重写，回传的 thinking 块也会失效。客户端打在 `tools` 上的断点会挪到这个标记块上，缓存的是 tools 加标记，不包含后面的内容。
