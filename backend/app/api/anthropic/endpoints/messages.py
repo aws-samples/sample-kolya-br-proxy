@@ -33,6 +33,7 @@ from app.services.background_tasks import BackgroundTaskManager
 from app.core.metrics import emit_request_metrics
 from app.services.bedrock import BedrockClient, get_fallback_models
 from app.services.gemini_client import is_gemini_model as _is_gemini_model
+from app.services.request_errors import bedrock_error_message
 from app.services.mantle_client import ResponsesRequestValidationError
 from app.services.mantle_models import (
     resolve_responses_model_id,
@@ -373,17 +374,10 @@ async def create_message(
             "ModelNotReadyException": 529,
             "ServiceUnavailableException": 529,
         }
-        safe_messages = {
-            "ValidationException": "Invalid request parameters",
-            "AccessDeniedException": "Access denied to the requested model",
-            "ThrottlingException": "Rate limit exceeded, please retry later",
-            "ModelNotReadyException": "Model is temporarily unavailable",
-            "ServiceUnavailableException": "Service temporarily unavailable",
-        }
         status_code = status_map.get(error_code, 502)
         raise HTTPException(
             status_code=status_code,
-            detail=safe_messages.get(error_code, "Upstream service error"),
+            detail=bedrock_error_message(error_code, error_message),
         )
     except Exception as e:
         logger.error(
@@ -654,19 +648,12 @@ async def stream_anthropic_messages(
             "ModelNotReadyException": "overloaded_error",
             "ServiceUnavailableException": "overloaded_error",
         }
-        safe_messages = {
-            "ValidationException": "Invalid request parameters",
-            "AccessDeniedException": "Access denied to the requested model",
-            "ThrottlingException": "Rate limit exceeded, please retry later",
-            "ModelNotReadyException": "Model is temporarily unavailable",
-            "ServiceUnavailableException": "Service temporarily unavailable",
-        }
         error_type = error_type_map.get(error_code, "api_error")
         error_data = {
             "type": "error",
             "error": {
                 "type": error_type,
-                "message": safe_messages.get(error_code, "Upstream service error"),
+                "message": bedrock_error_message(error_code, error_message),
             },
         }
         yield f"event: error\ndata: {_json.dumps(error_data)}\n\n"

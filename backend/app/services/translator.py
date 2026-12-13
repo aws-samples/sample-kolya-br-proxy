@@ -5,6 +5,11 @@ Request/response translator between OpenAI and Bedrock formats.
 import time
 
 from app.services.request_errors import reject_malformed
+from app.services.system_messages import (
+    order_after_next_user,
+    stays_in_place,
+    supports_mid_conversation_system,
+)
 from app.schemas.bedrock import BedrockMessage, BedrockRequest, BedrockResponse
 from app.schemas.openai import (
     ChatCompletionChoice,
@@ -171,6 +176,9 @@ class RequestTranslator:
         # Extract system message if present
         system_message = None
         messages = []
+        # Index in ``messages`` of each system / developer message ->
+        # (the form merged into top-level system, whether it is text only).
+        system_slots: dict[int, tuple] = {}
 
         # Track tool_use IDs to validate tool_result blocks
         expected_tool_results = set()
@@ -334,8 +342,12 @@ class RequestTranslator:
                             for part in content_parts
                             if part.type == "text" and part.text
                         )
-                    system_message = merge_system_content(
-                        system_message, new_system_content
+                    text_only = bool(content_parts) and all(
+                        part.type == "text" for part in content_parts
+                    )
+                    system_slots[len(messages)] = (new_system_content, text_only)
+                    messages.append(
+                        BedrockMessage(role="system", content=content_parts)
                     )
                 else:
                     messages.append(
@@ -346,12 +358,42 @@ class RequestTranslator:
 
             # String content format
             if msg.role == "system":
-                system_message = merge_system_content(system_message, msg.content or "")
+                system_slots[len(messages)] = (msg.content or "", bool(msg.content))
+                messages.append(
+                    BedrockMessage(role="system", content=msg.content or "")
+                )
             else:
                 messages.append(
                     BedrockMessage(role=msg.role, content=msg.content or "")
                 )
             i += 1
+
+        # System / developer messages: a Claude model that reads
+        # mid-conversation system messages gets them in the conversation, so
+        # a new instruction is appended to the prompt instead of rewriting
+        # its start (app.services.system_messages). One placed right before
+        # a user message moves to just after it, the nearest position the
+        # API accepts. Everything else - leading ones, other positions the
+        # API rejects, other models - is merged into the top-level system,
+        # in order, as before.
+        if supports_mid_conversation_system(request.model):
+            order = order_after_next_user([m.role for m in messages])
+        else:
+            order = list(range(len(messages)))
+        ordered = [messages[k] for k in order]
+        slots = [system_slots.get(k) for k in order]
+        in_place = stays_in_place([m.role for m in ordered], request.model)
+        placed: list[BedrockMessage] = []
+        for message, slot, keep in zip(ordered, slots, in_place):
+            if slot is None:
+                placed.append(message)
+                continue
+            merge_form, text_only = slot
+            if keep and text_only:
+                placed.append(message)
+            else:
+                system_message = merge_system_content(system_message, merge_form)
+        messages = placed
 
         # Chat responses now carry Claude's reasoning as reasoning_content.
         # Adaptive thinking defaults to display "omitted" (empty text) on

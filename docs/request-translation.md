@@ -76,7 +76,7 @@ sequenceDiagram
 
 | OpenAI Message | BedrockMessage | Notes |
 |---|---|---|
-| `role: "system"` | Extracted to `BedrockRequest.system` (top-level string) | All system / developer messages are joined in order |
+| `role: "system"` | Extracted to `BedrockRequest.system` (top-level string) | Leading system / developer messages are joined in order. Later ones stay in the conversation on Claude models that support it — see [7.6](#76-mid-conversation-system-messages) |
 | `role: "user"` (string content) | `role: "user", content: "..."` | Direct pass-through |
 | `role: "user"` (array content) | `role: "user", content: [BedrockContentPart...]` | Multimodal: text + images |
 | `role: "assistant"` (plain text) | `role: "assistant", content: "..."` | Direct pass-through |
@@ -521,6 +521,25 @@ The Anthropic path converts `BedrockStreamEvent` back to Anthropic SSE format, w
 | `content_block_stop` | `event: content_block_stop` | Direct mapping |
 | `message_delta` | `event: message_delta` | `stop_reason` preserved (no mapping) |
 | `message_stop` | `event: message_stop` | No `[DONE]` marker |
+
+### 7.6 Mid-conversation System Messages
+
+A `role: "system"` message inside `messages` (or an OpenAI `system` / `developer` message after the first turn) is sent to Claude **where the client put it** when both hold:
+
+- the model reads mid-conversation system messages on InvokeModel: Claude Opus 4.8, Opus 5, Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.x, Mythos 5.1 / 5.2 (not Sonnet 5, not ARN model IDs);
+- the position is one the API accepts: right after a `user` turn, and followed by an `assistant` turn or the end of the array.
+
+On `/v1/chat/completions` a system / developer message placed right before a user message is moved to just after it (`[assistant, developer, user]` → `[assistant, user, developer]`), the nearest position the API accepts; every later request reorders the same way.
+
+Everything else — leading system messages, other positions, other models — is merged into the top-level `system` as before. If a request falls back to a model without support, `_build_anthropic_body` merges them there.
+
+Why: merging rewrites the start of the prompt each time a new system message appears, so the whole prompt cache is written again, and on models with preserved thinking (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1+) every replayed thinking block fails the history check. Left in place, a new instruction only appends to the prompt.
+
+A system message carrying `output_config` (per-turn effort) always stays in place. `tool_addition` / `tool_removal` blocks are rejected with a 422: Claude on Bedrock InvokeModel does not take mid-conversation tool changes, and dropping them would leave a withdrawn tool callable.
+
+### 7.7 Upstream Validation Errors
+
+A Bedrock `ValidationException` is returned to the client with its reason (`Invalid request parameters: <reason>`), so the client can see which field, block or thinking check failed. ARNs and 12-digit AWS account IDs are masked and the reason is capped at 500 characters. Other Bedrock error codes keep their fixed messages.
 
 ---
 
