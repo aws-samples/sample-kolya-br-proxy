@@ -1,7 +1,9 @@
-"""Explicit cache markers are validated against the exact model's capability.
+"""Explicit cache markers are checked against the exact model's capability.
 
-A marker the model cannot honour must fail with a clear client error instead of
-being silently dropped or sent upstream as an unsupported breakpoint.
+Native /v1/responses requests fail with a clear client error. On the
+translated paths (Chat, Anthropic Messages) a marker the model can't honour
+is dropped instead: those clients place cache_control for Claude, and a cache
+hint must not fail the request.
 """
 
 import pytest
@@ -76,9 +78,13 @@ def test_image_breakpoint_is_allowed_for_gpt6_models(model):
 
 
 @pytest.mark.parametrize("model", ["openai.gpt-5.4", "openai.gpt-5.5"])
-def test_any_breakpoint_is_rejected_for_models_without_explicit_cache(model):
-    with pytest.raises(ValueError, match="does not support explicit prompt caching"):
-        validate_responses_cache_markers(_chat_payload(model, _text()))
+def test_markers_are_dropped_for_models_without_explicit_cache(model):
+    payload = _chat_payload(model, _text())
+    validate_responses_cache_markers(payload)
+    body = _openai_to_responses(payload)
+    # Implicit caching still applies; the request is not rejected.
+    assert "prompt_cache_breakpoint" not in str(body["input"])
+    assert "prompt_cache_options" not in body
 
 
 def test_unmarked_requests_remain_valid_everywhere():
@@ -143,15 +149,17 @@ def test_native_responses_rejects_more_than_four_breakpoints():
         validate_native_responses_cache(_native_body("openai.gpt-6-sol", *parts))
 
 
-def test_breakpoints_inside_tool_results_are_rejected():
+def test_breakpoints_inside_tool_results_become_output_breakpoints():
     payload = {
         "model": "openai.gpt-6-sol",
         "messages": [
             {"role": "tool", "tool_call_id": "c1", "content": [_text()]},
         ],
     }
-    with pytest.raises(ValueError, match="tool results"):
-        validate_responses_cache_markers(payload)
+    validate_responses_cache_markers(payload)
+    body = _openai_to_responses(payload)
+    output = body["input"][0]["output"]
+    assert output[0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
 
 
 def test_native_responses_checks_function_call_output_and_empty_markers():
@@ -178,5 +186,37 @@ def test_native_responses_checks_function_call_output_and_empty_markers():
 def test_validation_errors_are_client_safe_type():
     from app.services.mantle_client import PromptCacheValidationError
 
+    too_many = _chat_payload("openai.gpt-6-sol", *[_text() for _ in range(5)])
     with pytest.raises(PromptCacheValidationError):
-        validate_responses_cache_markers(_chat_payload("openai.gpt-5.4", _text()))
+        validate_responses_cache_markers(too_many)
+
+
+def _conversation(model, *turn_parts):
+    return {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": list(turn_parts)},
+        ],
+    }
+
+
+def test_conversation_keeps_implicit_lookback_with_client_breakpoints():
+    body = _openai_to_responses(_conversation("openai.gpt-6-sol", _text()))
+    assert "prompt_cache_options" not in body
+    assert body["input"][-1]["content"][0]["prompt_cache_breakpoint"] == {
+        "mode": "explicit"
+    }
+
+
+def test_conversation_with_four_breakpoints_stays_explicit():
+    body = _openai_to_responses(
+        _conversation("openai.gpt-6-sol", *[_text() for _ in range(4)])
+    )
+    assert body["prompt_cache_options"] == {"mode": "explicit"}
+
+
+def test_single_request_stays_explicit():
+    body = _openai_to_responses(_chat_payload("openai.gpt-6-sol", _text()))
+    assert body["prompt_cache_options"] == {"mode": "explicit"}

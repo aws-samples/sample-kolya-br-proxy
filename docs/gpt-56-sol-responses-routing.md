@@ -82,20 +82,31 @@ declared per route in the catalog.
 
 - Supported content blocks may carry `cache_control: {"type": "ephemeral"}`.
 - The gateway converts each marker to
-  `prompt_cache_breakpoint: {"mode": "explicit"}` and adds top-level
-  `prompt_cache_options: {"mode": "explicit"}`.
+  `prompt_cache_breakpoint: {"mode": "explicit"}`. A marker on a tool result
+  goes on the `function_call_output` output.
+- Cache mode: a single request (no earlier assistant or tool turn) uses
+  `prompt_cache_options: {"mode": "explicit"}`, so only the selected prefixes
+  incur cache writes. A conversation keeps implicit mode plus the client's
+  breakpoints: explicit-only mode looks up only the breakpoints in the
+  current request, so a client that moves its marker to the newest message
+  each turn (Anthropic style, Claude Code) would never read the history
+  back, while implicit mode also checks up to 20 earlier message endings. A
+  conversation that already carries four breakpoints stays explicit (the
+  implicit breakpoint takes one of the four write slots).
 - Requests may contain at most four breakpoints.
-- Markers on content the exact model cannot cache (or on any content for a
-  model without explicit caching) are rejected with a 4xx before the upstream
-  call, on Chat Completions, Anthropic Messages, and native Responses.
-- Tool-definition markers are rejected; place the breakpoint on a later text
-  block.
+- On Chat Completions and Anthropic Messages, a marker the exact model cannot
+  use - on assistant content, on a tool definition, on a content type the
+  model can't cache, or any marker for a model without explicit caching - is
+  dropped with a log line, not rejected: those clients place `cache_control`
+  for Claude, and a cache hint must not fail the request. Native
+  `/v1/responses` requests are still rejected with a 4xx before the upstream
+  call.
 - `service_tier: "ultrafast"` (GPT-6 Astra, GPT-6.1 Sol, GPT-6.2 Astra) is
   billed at the model-card Ultrafast rates (6× Standard); canonical Ultrafast
   requests use Mantle `us-east-1`. Other models reject Ultrafast with a 400.
   GPT-6.2 Astra launched with a promotion: Ultrafast bills at 3× Standard
   through 2027-02-28 (UTC) and 6× from 2027-03-01.
-- Requests without markers retain the implicit-cache wire shape.
+- Requests without markers keep the implicit-cache wire shape.
 
 ## Pricing
 

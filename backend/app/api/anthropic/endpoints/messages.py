@@ -1206,13 +1206,8 @@ def _anthropic_to_openai_messages(
                 for block in raw_blocks
                 if block.get("type") not in _THINKING_BLOCK_TYPES
             ]
-            if not for_gemini and any(
-                block.get("cache_control") for block in raw_blocks
-            ):
-                raise ResponsesRequestValidationError(
-                    "Explicit prompt cache breakpoints are not supported "
-                    "on assistant content for Responses API models"
-                )
+            # A cache_control marker on assistant content has no Responses
+            # equivalent; it is dropped (prune_responses_cache_markers).
             text_blocks = [block for block in raw_blocks if block.get("type") == "text"]
             unsupported = [
                 block.get("type")
@@ -1268,16 +1263,27 @@ def _anthropic_to_openai_messages(
                 pending_input.append(block)
             elif block_type == "tool_result":
                 flush_input()
-                if block.get("cache_control") and not for_gemini:
-                    raise ResponsesRequestValidationError(
-                        "Explicit prompt cache breakpoints are not supported "
-                        "on Anthropic tool_result blocks for Responses models"
-                    )
+                tool_content = _tool_result_content(block, for_gemini=for_gemini)
+                marker = block.get("cache_control")
+                if marker and not for_gemini:
+                    # Claude Code marks the newest tool_result; Responses takes
+                    # the breakpoint on the function_call_output's output.
+                    if isinstance(tool_content, str):
+                        tool_content = [
+                            {
+                                "type": "text",
+                                "text": tool_content,
+                                "cache_control": marker,
+                            }
+                        ]
+                    elif tool_content:
+                        last = {"cache_control": marker, **tool_content[-1]}
+                        tool_content = [*tool_content[:-1], last]
                 openai_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": block.get("tool_use_id", ""),
-                        "content": _tool_result_content(block, for_gemini=for_gemini),
+                        "content": tool_content,
                     }
                 )
             elif block_type in _THINKING_BLOCK_TYPES:
@@ -1324,12 +1330,8 @@ def _anthropic_to_openai_payload(
                     f"Anthropic tool type '{tool.type}' is only supported on "
                     "Claude models"
                 )
-            if tool.cache_control and not for_gemini:
-                raise ResponsesRequestValidationError(
-                    "Explicit prompt cache breakpoints are not supported directly "
-                    "on tool definitions; place the breakpoint on a following "
-                    "text or image input block"
-                )
+            # A marker on a tool definition has no Responses equivalent: the
+            # tools are cached as part of any later breakpoint's prefix.
             function = {
                 "name": tool.name,
                 "description": tool.description or "",

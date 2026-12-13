@@ -1,15 +1,10 @@
 """Client cache-control markers must survive every compatible gateway path."""
 
-from unittest.mock import MagicMock
-
 import pytest
 
 from app.api.anthropic.endpoints.messages import (
     _anthropic_to_openai_messages,
-    _handle_mantle_via_anthropic,
 )
-from app.api.v1.endpoints.chat import _handle_mantle_request
-from app.models.token import APIToken
 from app.schemas.anthropic import AnthropicMessagesRequest
 from app.schemas.openai import ChatCompletionRequest
 from app.services.anthropic_translator import AnthropicRequestTranslator
@@ -300,7 +295,7 @@ def test_messages_sol_preserves_message_cache_control():
     assert "prompt_cache_breakpoint" not in body["input"][0]["content"][1]
 
 
-def test_chat_sol_rejects_breakpoint_directly_on_tool_definition():
+def test_chat_sol_drops_breakpoint_directly_on_tool_definition():
     request = ChatCompletionRequest.model_validate(
         {
             "model": "global.openai.gpt-5.6-sol",
@@ -318,11 +313,11 @@ def test_chat_sol_rejects_breakpoint_directly_on_tool_definition():
         }
     )
 
-    with pytest.raises(ValueError, match="not supported directly on tool"):
-        _responses_body(request)
+    body = _responses_body(request)
+    assert "cache_control" not in str(body["tools"])
 
 
-def test_chat_sol_rejects_breakpoint_on_assistant_output_content():
+def test_chat_sol_drops_breakpoint_on_assistant_output_content():
     request = ChatCompletionRequest.model_validate(
         {
             "model": "openai.gpt-5.6-sol",
@@ -333,8 +328,8 @@ def test_chat_sol_rejects_breakpoint_on_assistant_output_content():
         }
     )
 
-    with pytest.raises(ValueError, match="not supported on assistant content"):
-        _responses_body(request)
+    body = _responses_body(request)
+    assert "prompt_cache_breakpoint" not in str(body["input"])
 
 
 @pytest.mark.asyncio
@@ -450,73 +445,94 @@ def test_messages_anthropic_preserves_tool_use_cache_control():
     assert body["messages"][0]["content"][0]["cache_control"] == CACHE_CONTROL
 
 
-@pytest.mark.asyncio
-async def test_chat_sol_stream_rejects_assistant_marker_before_response_starts():
-    request = ChatCompletionRequest.model_validate(
-        {
-            "model": "openai.gpt-5.6-sol",
-            "stream": True,
-            "messages": [
-                {"role": "assistant", "content": [_marked_text("prior output")]}
-            ],
-        }
-    )
-
-    with pytest.raises(ValueError, match="not supported on assistant content"):
-        await _handle_mantle_request(request, "req-test", MagicMock(spec=APIToken), 0.0)
-
-
-@pytest.mark.asyncio
-async def test_messages_sol_stream_rejects_assistant_marker_before_response_starts():
+def test_messages_sol_assistant_marker_is_dropped():
     request = AnthropicMessagesRequest.model_validate(
         {
             "model": "openai.gpt-5.6-sol",
             "max_tokens": 256,
-            "stream": True,
             "messages": [
-                {"role": "assistant", "content": [_marked_text("prior output")]}
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [_marked_text("prior output")]},
+                {"role": "user", "content": "continue"},
             ],
         }
     )
+    body = _openai_to_responses(
+        {"model": request.model, "messages": _anthropic_to_openai_messages(request)}
+    )
+    assert "prompt_cache_breakpoint" not in str(body["input"])
 
-    with pytest.raises(ValueError, match="not supported on assistant content"):
-        await _handle_mantle_via_anthropic(
-            request, "req-test", MagicMock(spec=APIToken), 0.0
-        )
 
-
-@pytest.mark.parametrize(
-    ("role", "block"),
-    [
-        (
-            "assistant",
-            {
-                "type": "tool_use",
-                "id": "tool-1",
-                "name": "lookup",
-                "input": {},
-                "cache_control": CACHE_CONTROL,
-            },
-        ),
-        (
-            "user",
-            {
-                "type": "tool_result",
-                "tool_use_id": "tool-1",
-                "content": "result",
-                "cache_control": CACHE_CONTROL,
-            },
-        ),
-    ],
-)
-def test_messages_sol_rejects_marked_non_text_blocks(role: str, block: dict):
+def test_messages_sol_tool_use_marker_is_dropped():
     request = AnthropicMessagesRequest.model_validate(
         {
             "model": "openai.gpt-5.6-sol",
             "max_tokens": 256,
-            "messages": [{"role": role, "content": [block]}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tool-1",
+                            "name": "lookup",
+                            "input": {},
+                            "cache_control": CACHE_CONTROL,
+                        }
+                    ],
+                },
+            ],
         }
     )
+    messages = _anthropic_to_openai_messages(request)
+    assert "cache_control" not in str(messages)
 
-    with pytest.raises(ValueError, match="not supported"):
-        _anthropic_to_openai_messages(request)
+
+def test_messages_sol_tool_result_marker_becomes_output_breakpoint():
+    """Claude Code marks the newest tool_result in every agent turn."""
+    request = AnthropicMessagesRequest.model_validate(
+        {
+            "model": "openai.gpt-5.6-sol",
+            "max_tokens": 256,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tool-1",
+                            "name": "lookup",
+                            "input": {},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tool-1",
+                            "content": "result",
+                            "cache_control": CACHE_CONTROL,
+                        }
+                    ],
+                },
+            ],
+        }
+    )
+    body = _openai_to_responses(
+        {"model": request.model, "messages": _anthropic_to_openai_messages(request)}
+    )
+    output_item = next(
+        i for i in body["input"] if i.get("type") == "function_call_output"
+    )
+    assert output_item["output"] == [
+        {
+            "type": "input_text",
+            "text": "result",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        }
+    ]
+    assert "prompt_cache_options" not in body
