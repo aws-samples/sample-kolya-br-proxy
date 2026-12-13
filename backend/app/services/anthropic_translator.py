@@ -252,6 +252,15 @@ class AnthropicRequestTranslator:
         # Convert tools
         bedrock_tools = None
         if request.tools:
+            # defer_loading only means something next to a tool search tool.
+            # Without one (Claude Code announces deferred tools with
+            # tool_addition, which InvokeModel doesn't take), deferred tools
+            # are loaded up front so they stay callable and the tool list
+            # never changes mid-conversation.
+            has_tool_search = any(
+                (tool.type or "").startswith("tool_search_tool")
+                for tool in request.tools
+            )
             bedrock_tools = []
             for tool in request.tools:
                 if tool.is_custom:
@@ -262,8 +271,11 @@ class AnthropicRequestTranslator:
                             input_schema=tool.input_schema,
                             strict=tool.strict,
                             cache_control=tool.cache_control,
-                            defer_loading=(tool.model_extra or {}).get("defer_loading")
-                            is True
+                            defer_loading=(
+                                has_tool_search
+                                and (tool.model_extra or {}).get("defer_loading")
+                                is True
+                            )
                             or None,
                         )
                     )

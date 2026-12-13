@@ -535,7 +535,7 @@ Everything else — leading system messages, other positions, other models — i
 
 Why: merging rewrites the start of the prompt each time a new system message appears, so the whole prompt cache is written again, and on models with preserved thinking (Opus 5.5, Sonnet 5.5, Haiku 5.5, Fable 5.1+) every replayed thinking block fails the history check. Left in place, a new instruction only appends to the prompt.
 
-A system message carrying `output_config` (per-turn effort) always stays in place. `tool_addition` / `tool_removal` blocks are rejected with a 422: Claude on Bedrock InvokeModel does not take mid-conversation tool changes, and dropping them would leave a withdrawn tool callable.
+A system message carrying `output_config` (per-turn effort) always stays in place. `tool_addition` / `tool_removal` blocks (Claude Code uses them to surface deferred tools) are removed: Claude on Bedrock InvokeModel does not take mid-conversation tool changes. `defer_loading` is forwarded only when the request has a tool search tool; otherwise deferred tools are loaded from the first turn. The tool list then never changes during the conversation, so the prompt cache and replayed thinking blocks stay valid. A withdrawn tool stays declared; if the model calls it, the client answers with an error.
 
 ### 7.7 Upstream Validation Errors
 

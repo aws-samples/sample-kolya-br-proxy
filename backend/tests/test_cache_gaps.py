@@ -142,19 +142,46 @@ def test_client_markers_untouched_without_a_one_hour_key():
 # --- defer_loading ------------------------------------------------------------
 
 
-def test_defer_loading_reaches_claude():
+DEFERRED = {
+    "name": "rare",
+    "description": "d",
+    "input_schema": {"type": "object"},
+    "defer_loading": True,
+}
+READ = {"name": "read", "description": "d", "input_schema": {"type": "object"}}
+
+
+def test_defer_loading_reaches_claude_with_tool_search():
     tools = [
-        {"name": "read", "description": "d", "input_schema": {"type": "object"}},
-        {
-            "name": "rare",
-            "description": "d",
-            "input_schema": {"type": "object"},
-            "defer_loading": True,
-        },
+        {"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"},
+        READ,
+        DEFERRED,
     ]
     body = _anthropic_body(_loop(1), tools=tools, auto_cache=False)
-    assert "defer_loading" not in body["tools"][0]
-    assert body["tools"][1]["defer_loading"] is True
+    assert "defer_loading" not in body["tools"][1]
+    assert body["tools"][2]["defer_loading"] is True
+
+
+def test_claude_code_deferred_tools_load_up_front_and_stay_stable():
+    """Without tool search, Claude Code surfaces deferred tools with
+    tool_addition, which InvokeModel doesn't take: the tool is loaded from
+    the start, the block is removed, and the tool list never changes."""
+    before = _anthropic_body(_loop(1), tools=[READ, DEFERRED], auto_cache=False)
+    after_messages = _loop(1) + [
+        {
+            "role": "system",
+            "content": [
+                {
+                    "type": "tool_addition",
+                    "tool": {"type": "tool_reference", "name": "rare"},
+                }
+            ],
+        }
+    ]
+    after = _anthropic_body(after_messages, tools=[READ, DEFERRED], auto_cache=False)
+    assert all("defer_loading" not in tool for tool in before["tools"])
+    assert before["tools"] == after["tools"]
+    assert "tool_addition" not in json.dumps(after)
 
 
 # --- Converse checkpoints -----------------------------------------------------
