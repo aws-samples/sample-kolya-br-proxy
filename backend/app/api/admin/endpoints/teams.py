@@ -17,6 +17,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
+    can_access_token,
     check_resource_scope,
     get_allowed_resource_ids,
     get_audit_log_service,
@@ -439,6 +440,19 @@ async def delete_team(
     team = await service.get_team(team_uuid)
     team_name = team.name
 
+    # Deleting a team soft-deletes every member key, so the caller must be
+    # allowed to manage each of them, not just the team.
+    member_tokens = await db.execute(
+        select(APIToken)
+        .join(TeamMember, TeamMember.token_id == APIToken.id)
+        .where(TeamMember.team_id == team_uuid, APIToken.is_deleted.is_(False))
+    )
+    if not all(can_access_token(current_user, t) for t in member_tokens.scalars()):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Team contains API keys outside your permission scope",
+        )
+
     token_hashes = await service.delete_team(team_uuid)
 
     if token_hashes:
@@ -526,11 +540,10 @@ async def remove_member(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid ID format")
 
-    # Fetch before deletion — data needed for cache key + audit
-    token_result = await db.execute(
-        select(APIToken.token_hash, APIToken.name).where(APIToken.id == token_uuid)
-    )
-    token_row = token_result.one_or_none()
+    # Removing a member soft-deletes the key, so the caller must be allowed to
+    # manage the key itself, not just the team. Also gives us the cache key
+    # and name for the audit entry before deletion.
+    token_row = await require_token_access(db, current_user, token_uuid)
 
     service = TeamService(db)
     await service.remove_member(team_uuid, token_uuid)
@@ -564,6 +577,9 @@ async def adjust_member(
         token_uuid = UUID(token_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid ID format")
+
+    # The allocation is the key's spending limit: key scope required.
+    await require_token_access(db, current_user, token_uuid)
 
     service = TeamService(db)
     member = await service.adjust_member_allocation(
@@ -612,6 +628,10 @@ async def transfer_allocation(
         to_uuid = UUID(request.to_token_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid ID format")
+
+    # Moves spending limit between two keys: both must be in key scope.
+    for tid in (from_uuid, to_uuid):
+        await require_token_access(db, current_user, tid)
 
     service = TeamService(db)
     await service.transfer_allocation(

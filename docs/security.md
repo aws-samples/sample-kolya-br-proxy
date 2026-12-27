@@ -767,6 +767,10 @@ Permission value rules:
 - `false` or missing: no access (403)
 - **Special case**: when `permissions` is `null` or empty `{}`, the admin has full access to all business operations (no restrictions applied). Once any key is set in `permissions`, unset keys are treated as denied
 
+**Operations that touch a key need key scope too.** Adding a key to a team, removing it (which soft-deletes the key), changing its allocation, transferring allocation between keys, and deleting a team (which soft-deletes every member key) all change what a key can do. Each of these checks `manage_teams` for the team *and* that the caller owns the key or holds it in `manage_api_keys`. Keys outside the caller's scope return `404`, the same as a missing key, so the response does not confirm the key exists. Deleting a team that holds any such key returns `403`.
+
+**The activity feed follows the same scope.** For a scoped admin, `api_token` entries only appear for keys in `manage_api_keys`, keys the admin owns, or actions the admin performed. `team` entries follow `manage_teams` in the same way. This stops the feed from leaking the IDs of keys the admin cannot manage.
+
 ### Super Admin vs Admin Comparison
 
 #### Super Admin Only
@@ -789,7 +793,7 @@ Permission value rules:
 | Alert rules | `/admin/alerts/rules/*` | `manage_api_keys` | — |
 | Alert notifications | `/admin/alerts/notifications/*` | `manage_api_keys` | — |
 | Team CRUD | `/admin/teams/*` | `manage_teams` | Yes (scoped to specific teams) |
-| Team members | `/admin/teams/{id}/members/*` | `manage_teams` | Yes |
+| Team members | `/admin/teams/{id}/members/*`, `/admin/teams/{id}/transfer` | `manage_teams` **and** access to each key | Yes — team scope plus key scope (see below) |
 | Model config | `/admin/models/*` | `manage_models` | Yes |
 | Usage stats | `/admin/usage/*` | `view_usage` | — |
 | Pricing table | `/admin/monitor/pricing-table` | `view_monitor` | — |
@@ -799,7 +803,7 @@ Permission value rules:
 | Feature | Endpoint | Description |
 |---------|----------|-------------|
 | Dashboard | `/` | Overview page |
-| Activity | `/admin/audit-logs/activity` | Recent admin operations |
+| Activity | `/admin/audit-logs/activity` | Recent admin operations; scoped admins only see key and team entries within their scope |
 | Playground | `/playground` | Conversation testing |
 | Settings | `/settings` | Personal account settings |
 

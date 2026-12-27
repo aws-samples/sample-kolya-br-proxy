@@ -3,22 +3,25 @@
 # pyright: reportGeneralTypeIssues=false, reportArgumentType=false
 """Audit log viewing endpoints."""
 
+import json
 import time
 from datetime import datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
     get_audit_log_service,
     get_current_superadmin,
+    get_allowed_resource_ids,
     get_current_user_from_jwt,
 )
 from app.core.database import get_db
 from app.models.audit_log import AuditAction, AuditLog
+from app.models.token import APIToken
 from app.models.user import User, UserRole
 from app.services.audit_log import AuditLogService
 
@@ -54,6 +57,72 @@ async def _get_super_admin_ids(db: AsyncSession) -> list:
     ids = [row.id for row in result]
     _super_admin_cache = (now, ids)
     return ids
+
+
+def activity_scope_filters(user: User) -> list:
+    """Hide activity on keys and teams outside the caller's permission scope.
+
+    Every api_token entry carries the key's ID, and team entries carry member
+    key names/IDs. A scoped admin must not learn IDs of keys they cannot
+    manage, so those entries are limited to resources in the caller's scope,
+    keys the caller owns, and actions the caller performed.
+    """
+    if user.role in (UserRole.SUPER_ADMIN, UserRole.VIEWER):
+        return []
+
+    filters = []
+    key_scope = get_allowed_resource_ids(user, "manage_api_keys")
+    if key_scope is not None:
+        owned_keys = select(cast(APIToken.id, String)).where(
+            APIToken.user_id == user.id
+        )
+        filters.append(
+            or_(
+                AuditLog.resource_type.is_(None),
+                AuditLog.resource_type != "api_token",
+                AuditLog.user_id == user.id,
+                AuditLog.resource_id.in_(key_scope),
+                AuditLog.resource_id.in_(owned_keys),
+            )
+        )
+    team_scope = get_allowed_resource_ids(user, "manage_teams")
+    if team_scope is not None:
+        filters.append(
+            or_(
+                AuditLog.resource_type.is_(None),
+                AuditLog.resource_type != "team",
+                AuditLog.user_id == user.id,
+                AuditLog.resource_id.in_(team_scope),
+            )
+        )
+    return filters
+
+
+_KEY_ID_DETAIL_FIELDS = ("token_id", "from_token_id", "to_token_id")
+
+
+def redact_key_ids(details: str | None, visible_key_ids: set[str] | None) -> str | None:
+    """Blank key IDs in an entry's details that the caller may not see.
+
+    Model and team-transfer entries name keys in ``details`` rather than in
+    ``resource_id``, so the row filter alone does not hide them.
+    ``visible_key_ids`` of None means the caller sees every key.
+    """
+    if not details or visible_key_ids is None:
+        return details
+    try:
+        data = json.loads(details)
+    except ValueError:
+        return details
+    if not isinstance(data, dict):
+        return details
+    changed = False
+    for field in _KEY_ID_DETAIL_FIELDS:
+        value = data.get(field)
+        if value is not None and str(value) not in visible_key_ids:
+            data[field] = None
+            changed = True
+    return json.dumps(data) if changed else details
 
 
 router = APIRouter()
@@ -212,7 +281,8 @@ async def list_activity(
 ):
     """
     Activity feed visible to all admins.
-    Shows only management operations (token/team/model/admin CRUD).
+    Shows only management operations (token/team/model/admin CRUD). Scoped
+    admins only see key and team entries within their permission scope.
     """
     start_date = datetime.utcnow() - timedelta(days=days)
 
@@ -225,6 +295,7 @@ async def list_activity(
         super_admin_ids = await _get_super_admin_ids(db)
         if super_admin_ids:
             filters.append(AuditLog.user_id.notin_(super_admin_ids))
+    filters.extend(activity_scope_filters(current_user))
 
     base_filter = tuple(filters)
 
@@ -252,6 +323,18 @@ async def list_activity(
         )
         email_map = {str(row.id): row.email for row in result}
 
+    # Key IDs the caller may see inside entry details (None = all).
+    visible_key_ids: set[str] | None = None
+    if current_user.role not in (UserRole.SUPER_ADMIN, UserRole.VIEWER):
+        key_scope = get_allowed_resource_ids(current_user, "manage_api_keys")
+        if key_scope is not None:
+            owned = await db.execute(
+                select(APIToken.id).where(APIToken.user_id == current_user.id)
+            )
+            visible_key_ids = {str(k) for k in key_scope} | {
+                str(row.id) for row in owned
+            }
+
     items = [
         ActivityItem(
             id=str(log.id),
@@ -260,7 +343,11 @@ async def list_activity(
             action=log.action.value,
             resource_type=log.resource_type,
             resource_id=log.resource_id,
-            details=log.details,
+            details=(
+                log.details
+                if log.user_id == current_user.id
+                else redact_key_ids(log.details, visible_key_ids)
+            ),
             created_at=log.created_at,
         )
         for log in logs
